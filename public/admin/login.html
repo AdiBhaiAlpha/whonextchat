@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Admin sign in | WhoNext Chat</title><meta name="description" content="Restricted"><meta name="theme-color" content="#231F20"><link rel="icon" href="/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/app.css"><meta name="robots" content="noindex,nofollow"></head><body class="login"><header class="top"><div class="bar"><a class="brand" href="/admin/login"><img src="/logo.svg" alt="" width="34" height="34"><span>WhoNext<b>Admin</b></span></a></div><div class="stripe"></div></header>
+<main><div class="box"><h2 style="font-size:24px;margin-bottom:6px">Administrator sign in</h2><p class="fine" style="margin-bottom:8px">Authorized personnel only.</p>
+<form id="lf" autocomplete="off"><label class="f" for="u">Username</label><input type="text" id="u" required autocapitalize="none" autocomplete="username"><label class="f" for="p">Password</label><input type="password" id="p" required autocomplete="current-password"><div class="row"><button class="btn btn-k" style="width:100%" id="lb">Sign in</button></div><div class="err" id="er" role="alert"></div></form></div></main>
+<script src="/assets/common.js"></script><script>
+const f=document.getElementById('lf');
+if(sessionStorage.getItem('wn_adm'))location.replace('/admin');
+f.onsubmit=async e=>{e.preventDefault();const b=document.getElementById('lb'),er=document.getElementById('er');b.disabled=true;er.textContent='';
+const r=await WN.api('admin/login',{method:'POST',body:{username:u.value.trim(),password:p.value}});
+if(r.ok&&r.data.token){sessionStorage.setItem('wn_adm',r.data.token);location.replace('/admin')}else{er.textContent=r.data.error||'Could not sign in. Try again.';b.disabled=false}};
+</script></body></html>
