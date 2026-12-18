@@ -32,17 +32,21 @@ Two layers, each doing what it is good at:
 Short-window rate-limit counters are the only ephemeral in-process state.
 
 ### Firebase rules (required)
-Server REST access needs read/write on the `whonext` subtree. In the Firebase
-console → Realtime Database → Rules, merge this branch into your existing
-rules (keep your other paths intact):
+Server REST access needs read/write on the `whonext` subtree. A ready-to-paste
+document is in **`firebase.rules.json`** (repo root). In the Firebase console →
+Realtime Database → Rules:
 
-```json
-{
-  "rules": {
-    "whonext": { ".read": true, ".write": true }
-  }
-}
-```
+- **Merge, don't blindly replace:** add the `"whonext": { ".read": true, ".write": true }`
+  branch inside the top-level `"rules"` object, keeping any existing Lumora
+  paths/rules intact. The file's root `".read": false, ".write": false` is the
+  safe default only if your current rules are already the locked template.
+- Then click **Publish**. Verify in the Data tab that the selected instance is
+  `lumora-ltd-default-rtdb.firebaseio.com` (the databaseURL in config).
+
+Tradeoff: open subtree rules mean anyone who knows the database URL can
+read/write under `/whonext` (including report evidence). For a locked-down
+setup instead, keep rules fully closed and set `FIREBASE_SECRET` in
+`api/_lib/config.js` to a legacy database secret (secret access bypasses rules).
 
 (Or set `FIREBASE_SECRET` in `api/_lib/config.js` to a legacy database
 secret.) Until rules allow it, the deployed API returns errors on
