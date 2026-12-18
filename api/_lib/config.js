@@ -2,8 +2,10 @@
 // This file only runs on the server (Vercel Functions) and is never sent to browsers.
 // Keep the repository PRIVATE because secrets live here.
 // NOTE: the values below are intentionally kept exactly as the owner requested.
-// Do not move them to environment variables. (The Ably keys are the exception the
-// owner added later: Firebase was removed and Ably is now the realtime layer.)
+// Do not move them to environment variables. The FIREBASE object below is the
+// SINGLE SOURCE OF TRUTH for Firebase in this repo (owner-provided web config,
+// verbatim) — no other database URL exists anywhere in the codebase. Ably's
+// rest.ably.io endpoints are the only exception (realtime transport only).
 const crypto = require('crypto');
 // Admin credentials: hardcoded, but stored ONLY as a fully base64-encoded
 // "name=value&name=value" string (admin_user=...&admin_pass=...). The plaintext
@@ -25,6 +27,7 @@ module.exports = {
   // ImgBB image hosting (chat images are uploaded server-side, never from the browser)
   IMGBB_KEY: '74c731b16019f9f3bb556165d892f269',
 
+  // For Firebase JS SDK v7.20.0 and later, measurementId is optional
   // Firebase Realtime Database — coordination/persistence layer (online
   // presence, matchmaking queue/rooms, bans, reports, settings), under the
   // `whonext` namespace so it never collides with the owner's other apps on
@@ -76,9 +79,9 @@ module.exports = {
     WAIT_MS: 12000
   },
 
-  // Hardcoded operational limits (not secrets). NOTE: counters/bans/reports are
-  // kept in a per-instance TEMPORARY datastore (see api/[...path].js) by owner
-  // decision — there is intentionally no persistent database anymore.
+  // Hardcoded operational limits (not secrets). NOTE: bans/reports/settings/
+  // presence/matchmaking persist in Firebase (above); only these short-window
+  // rate-limit counters are kept in a per-instance temporary datastore.
   LIMITS: {
     TOKEN_PER_MIN_IP: 60,
     TOKEN_PER_MIN_UID: 30,
