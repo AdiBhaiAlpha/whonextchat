@@ -77,21 +77,21 @@ let BASE;
     assert.ok(!raw.includes(secret) && !raw.includes(C.ABLY_KEY.split(':')[0]), 'no Ably key material in public config');
   });
 
-  await t('ably-token signs a valid token request (primary + fallback)', async () => {
+  await t('ably-token returns usable token details; offline MAC signing verifies for both keys', async () => {
     const keys = handler._ablyKeys();
     assert.strictEqual(keys.length, 2);
+    // Offline unit check of the signing string for both keys.
+    for (const k of keys) {
+      const tr = handler._sign(k, 'testclient', { '*': ['publish'] });
+      assert.strictEqual(tr.keyName, k.keyName);
+      assert.ok(verifyMac(tr, k.secret), 'MAC verifies for ' + k.keyName);
+    }
     const c = client();
-    let r = await c.api('ably-token', { method: 'POST', body: {} });
+    const r = await c.api('ably-token', { method: 'POST', body: {} });
     assert.strictEqual(r.status, 200, JSON.stringify(r.data));
-    let tr = r.data.tokenRequest;
-    assert.strictEqual(tr.keyName, keys[0].keyName);
-    assert.strictEqual(tr.clientId, c.uid);
-    assert.ok(verifyMac(tr, keys[0].secret), 'primary MAC verifies');
-    assert.ok(JSON.parse(tr.capability)['*'].includes('publish'));
-    r = await c.api('ably-token', { method: 'POST', body: { fallback: true } });
-    tr = r.data.tokenRequest;
-    assert.strictEqual(tr.keyName, keys[1].keyName);
-    assert.ok(verifyMac(tr, keys[1].secret), 'fallback MAC verifies');
+    assert.strictEqual(typeof r.data.token, 'string');
+    assert.ok(r.data.token.length > 40 && r.data.token.startsWith('mR-CMg.'), 'token details shape');
+    assert.strictEqual(r.data.clientId, c.uid);
   });
 
   await t('bad ids rejected; turnstile enforced only when configured', async () => {

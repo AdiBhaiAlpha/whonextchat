@@ -11,7 +11,8 @@
   var ably = null, lobby = null, roomChan = null, roomId = null, partnerId = null, partnerDev = null;
   var inRoom = false, ended = false, pendingOffer = null, offerTimer = null, pairTimer = null, extTimer = null;
   var offeredTo = {}, memberDevs = {}, transcript = [], waitingSince = 0, usingFallback = false;
-  var seen = new Set();
+  var lastPartnerId = null, searchTimer = null;
+  var seen = new Set(), seenOffers = new Set();
 
   function show(n) {
     ['gate', 'find', 'ban'].forEach(function (k) { el[k].hidden = k !== n; });
@@ -155,8 +156,10 @@
     if (usingFallback) ap.fallback = '1';
     if (turnTokenVal) ap.turnstile = turnTokenVal;
     if (Object.keys(ap).length) opts.authParams = ap;
-    ably = new Ably.Realtime(opts);
-    ably.connection.on('failed', function () {
+    // Ably v3 (@ably/pubsub-device, required by MAU-pricing accounts) exposes
+    // createClient; v2 exposes Realtime. Support both, prefer v3.
+    ably = (typeof Ably.createClient === 'function') ? Ably.createClient(opts) : new Ably.Realtime(opts);
+    if (ably.connection && typeof ably.connection.on === 'function') ably.connection.on('failed', function () {
       if (!usingFallback) { // primary Ably key rejected: retry once with the fallback key
         usingFallback = true;
         try { ably.close(); } catch (e) {}
@@ -198,7 +201,7 @@
     roomId = null; partnerId = null; partnerDev = null; inRoom = false; transcript = [];
   }
   function enterChatState() {
-    inRoom = true; pendingOffer = null; clearOfferTimer(); stopExtWatch();
+    inRoom = true; pendingOffer = null; clearOfferTimer(); stopExtWatch(); stopSearchRetry();
     reset(); room = roomId;
     show('chat'); sys('You are connected to a stranger. Say hello, and never share personal details.'); status('Connected', 'ok');
     el.txt.disabled = false; el.file.disabled = false; el.imgb.style.opacity = '';
@@ -212,6 +215,17 @@
     if (pairTimer) return;
     pairTimer = setTimeout(function () { pairTimer = null; tryPair(); }, 250);
   }
+  function schedulePairRetry(ms) {
+    if (pairTimer) clearTimeout(pairTimer);
+    pairTimer = setTimeout(function () { pairTimer = null; tryPair(); }, ms);
+  }
+  // While searching, re-check pairing every 2s: presence snapshots can be stale
+  // and a single missed trigger would otherwise stall the match indefinitely.
+  function startSearchRetry() {
+    if (searchTimer) return;
+    searchTimer = setInterval(function () { if (alive && !inRoom && !extMode) tryPair(); }, 2000);
+  }
+  function stopSearchRetry() { if (searchTimer) { clearInterval(searchTimer); searchTimer = null; } }
   async function tryPair() {
     if (!alive || inRoom || pendingOffer || extMode || !lobby) return;
     var members;
@@ -223,7 +237,15 @@
     for (i = 0; i < pairs.length; i++) if (pairs[i].a === myId || pairs[i].b === myId) mine = pairs[i];
     if (!mine || mine.initiator !== myId) return; // the lower id initiates; we wait for their offer
     var partner = mine.a === myId ? mine.b : mine.a;
-    if (offeredTo[partner] && Date.now() - offeredTo[partner] < 15000) return;
+    // Pressing Next means "someone new": avoid the previous partner while other
+    // people are around. With only the two of you online, rematching is allowed.
+    if (partner === lastPartnerId && members.length > 2) { schedulePairRetry(1000); return; }
+    if (offeredTo[partner] && Date.now() - offeredTo[partner] < 15000) {
+      // Cooldown still running: schedule a retry for when it expires instead of
+      // silently giving up (no presence event may arrive to re-trigger us).
+      schedulePairRetry(15000 - (Date.now() - offeredTo[partner]) + 100);
+      return;
+    }
     initiateOffer(partner);
   }
   async function initiateOffer(partner) {
@@ -246,17 +268,34 @@
           if (roomId === r) { roomId = null; partnerId = null; }
           schedulePair();
         }
-      }, 8000);
+      }, 4000); // short: a dead/ghost partner costs at most one 4s cycle before we re-pair
     } catch (e) { pendingOffer = null; await leaveRoomChan(); }
+  }
+  async function catchUpOffers() {
+    try {
+      var h = await lobby.history({ limit: 30 });
+      var nowT = Date.now();
+      for (var i = h.items.length - 1; i >= 0; i--) {
+        var m = h.items[i];
+        if (m.name === 'offer' && m.data && m.data.to === myId && nowT - (m.timestamp || 0) < 20000) {
+          onOffer({ data: m.data, clientId: m.clientId });
+        }
+      }
+    } catch (e) {}
   }
   async function onOffer(msg) {
     var d = msg.data || {};
     if (d.to !== myId || msg.clientId !== d.from || inRoom || pendingOffer || extMode) return;
+    if (d.room && seenOffers.has(d.room)) return; // live + history catch-up must not double-accept
+    if (d.room) seenOffers.add(d.room);
     roomId = d.room; partnerId = d.from;
     try {
       var ms = await lobby.presence.get();
       ms.forEach(function (m) { if (m.data && m.data.dev) memberDevs[m.clientId] = m.data.dev; });
     } catch (e) {}
+    if (partnerId === lastPartnerId && ((typeof ms !== 'undefined' && ms && ms.length) || 0) > 2) {
+      roomId = null; partnerId = null; return; // previous partner: decline while alternatives exist
+    }
     partnerDev = memberDevs[partnerId] || null;
     try {
       roomChan = ably.channels.get('wn-room-' + roomId);
@@ -276,13 +315,17 @@
         lobby.subscribe('offer', function (msg) { onOffer(msg); });
         lobby.presence.subscribe(function (u) {
           if (u.clientId && u.data && u.data.dev) memberDevs[u.clientId] = u.data.dev;
+          // A member (re)entering the lobby is available again: forget any old
+          // offer cooldown for them so re-pairing after Next is not blocked.
+          if (u.clientId && (u.action === 'enter' || u.action === 'present' || u.action === 'update')) delete offeredTo[u.clientId];
           schedulePair();
         });
       }
       await lobby.attach();
       await lobby.presence.enter({ dev: WN.dev });
       waitingSince = Date.now(); extFailed = false;
-      startExtWatch(); schedulePair();
+      catchUpOffers(); // an offer published before our subscription attached would otherwise be missed until timeout
+      startExtWatch(); startSearchRetry(); schedulePair();
     } catch (e) { status('Offline'); sys('Could not connect. Please press Next to retry.'); }
   }
   function startExtWatch() {
@@ -321,6 +364,7 @@
   async function nextChat() {
     if (switching) return; // double-click / impatient double Next must not create two searches
     switching = true; el.next.disabled = true; disarmEsc(false);
+    if (partnerId) lastPartnerId = partnerId; // "Next" means someone new, not the same stranger again
     try { await leaveCurrent(); } catch (e) {}
     reset(); show('find'); status('Searching', 'warn');
     alive = true; switching = false;
@@ -328,7 +372,7 @@
   }
   async function cancelSearch() {
     if (switching) return;
-    switching = true; alive = false; disarmEsc(false);
+    switching = true; alive = false; disarmEsc(false); stopSearchRetry();
     try { await leaveCurrent(); if (lobby) await lobby.presence.leave(); } catch (e) {}
     switching = false; show('gate'); status('Ready');
   }

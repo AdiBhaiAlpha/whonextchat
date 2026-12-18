@@ -311,14 +311,16 @@ module.exports = async (req, res) => {
       if (!(await turnstileOk(body.turnstile || c.q.get('turnstile') || '', c.ip, c.dev, c.uid))) {
         return sendRes(res, 403, { turnstile: true, error: 'Bot check failed. Please try again.' });
       }
-      const keys = ablyKeys();
-      if (!keys.length) return sendRes(res, 503, { error: 'Realtime is not configured.' });
-      const useFallback = body.fallback === true || body.fallback === '1' || c.q.get('fallback') === '1';
-      const k0 = useFallback ? (keys[1] || keys[0]) : keys[0];
+      if (!ablyKeys().length) return sendRes(res, 503, { error: 'Realtime is not configured.' });
       // Wildcard channel "*" is required: this Ably version does not match wn-* patterns for publish.
       const capability = { '*': ['subscribe', 'publish', 'presence', 'history'] };
-      const tr = signTokenRequest(k0, c.uid, capability);
-      out = [200, { tokenRequest: tr }];
+      try {
+        // Exchange the signed request server-side (primary key, then fallback) and
+        // return TokenDetails: both SDK v2 and v3 accept {token,...} from authUrl,
+        // while a {tokenRequest:{...}} wrapper is rejected by v3.
+        const t = await getToken(c.uid, capability);
+        out = [200, { token: t.token, expires: t.expires, issued: t.issued, capability: t.capability, clientId: t.clientId }];
+      } catch (e) { out = [502, { error: 'Realtime unavailable. Please try again.' }]; }
     } else if (c.p.startsWith('admin/')) out = await admin(c, k);
     else if (c.p.startsWith('chat/')) out = await chat(c, k);
     else out = [404, { error: 'Not found' }];

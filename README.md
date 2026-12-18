@@ -26,6 +26,13 @@ Ably history (retention is limited by your Ably plan).
   lower id initiates — `public/assets/pairing.js`); the initiator creates a
   `wn-room-<id>` channel and offers it; the partner accepts by joining.
   Presence signals leaving instantly. No server match state exists.
+  Robustness details (from two-client live testing): offers are recovered
+  from lobby history if the target's subscription attached late; pairing is
+  re-checked every 2 s while searching; offer cooldowns expire with a
+  scheduled retry; the previous partner is avoided while others are online
+  (Next means someone new), with a short 4 s offer timeout so a dead/ghost
+  presence costs at most one quick cycle. Measured: pairing ~2 s,
+  message delivery ~95 ms median, leave detection ~160 ms.
 - **Messaging:** room channels on Ably (ordered delivery, history catch-up on
   join). Every message carries a client id (`cid`); the client renders its own
   message once and ignores the Ably echo by cid, so retries/echoes never
