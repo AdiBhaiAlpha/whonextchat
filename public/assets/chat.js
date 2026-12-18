@@ -1,11 +1,17 @@
 (function () {
   var $ = function (s) { return document.querySelector(s); };
   var el = { gate: $('#gate'), find: $('#find'), ban: $('#ban'), msgs: $('#msgs'), form: $('#form'), st: $('#st'),
-    rep: $('#rep'), next: $('#next'), txt: $('#txt'), file: $('#file'), dlg: $('#dlg'), imgb: $('#imgb') };
-  var room = null, after = '', alive = false, busy = false, ended = false, seen = new Set();
-  var gen = 0, switching = false, failStreak = 0, loopTimer = null, inflight = null;
-  var extMode = false, extFailed = false, bridge = null, localSeq = 0;
-  var turnWidget = null, turnToken = '', publicCfg = null;
+    rep: $('#rep'), next: $('#next'), txt: $('#txt'), file: $('#file'), dlg: $('#dlg'), imgb: $('#imgb'), sure: $('#sure') };
+  var myId = WN.uid;
+  var room = null, alive = false, switching = false;
+  var escArmUntil = 0, escTimer = null; // double-Esc confirmation window (2s)
+  var extMode = false, extFailed = false, bridge = null, localSeq = 0, extCfg = null;
+  var turnWidget = null, turnTokenVal = '', publicCfg = null;
+  // Ably transport state
+  var ably = null, lobby = null, roomChan = null, roomId = null, partnerId = null, partnerDev = null;
+  var inRoom = false, ended = false, pendingOffer = null, offerTimer = null, pairTimer = null, extTimer = null;
+  var offeredTo = {}, memberDevs = {}, transcript = [], waitingSince = 0, usingFallback = false;
+  var seen = new Set();
 
   function show(n) {
     ['gate', 'find', 'ban'].forEach(function (k) { el[k].hidden = k !== n; });
@@ -20,7 +26,7 @@
     return Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
   }
   function add(m) {
-    if (seen.has(m.id)) return; seen.add(m.id); if (String(m.id) > after && m.id.charAt(0) !== 'x') after = m.id;
+    if (seen.has(m.id)) return; seen.add(m.id);
     var d = document.createElement('div'); d.className = 'b ' + (m.me ? 'me' : 'st');
     if (m.ty === 'i') {
       if (!/^https:\/\/i\.ibb\.co\//.test(m.x)) return;
@@ -32,36 +38,94 @@
   }
   function addLocal(text, me) { add({ id: 'x' + (++localSeq), me: me, ty: 't', x: text }); }
   function blocked(r) {
-    if (r.status === 403 && r.data.banned) {
+    if (r.data && r.data.banned) {
       alive = false; stopBridge(); show('ban'); status('Restricted');
       $('#bm').textContent = (r.data.until ? 'Your access is suspended until ' + new Date(r.data.until).toLocaleString() + '. ' : 'Your access has been permanently restricted. ') +
         (r.data.reason ? 'Reason: ' + r.data.reason : 'This follows a violation of our Terms.');
       return true;
     }
-    if (r.status === 503 && (r.data.maintenance || r.data.config)) {
+    if (r.data && r.data.maintenance) {
       alive = false; stopBridge(); show('ban'); status('Paused'); $('#bt').textContent = 'Back soon';
-      $('#bm').textContent = r.data.config ? 'WhoNext Chat is temporarily unavailable. Please try again shortly.' : 'WhoNext Chat is under maintenance. Please try again shortly.'; return true;
+      $('#bm').textContent = 'WhoNext Chat is under maintenance. Please try again shortly.'; return true;
     }
     return false;
   }
   function reset() {
-    room = null; after = ''; ended = false; extMode = false; seen.clear();
+    disarmEsc(false);
+    room = null; ended = false; seen.clear();
     el.msgs.innerHTML = ''; el.txt.disabled = false; el.imgb.style.opacity = ''; el.file.disabled = false;
     el.next.disabled = false; el.next.textContent = 'Next';
   }
   function stopBridge() { if (bridge) { try { bridge.disconnect(); } catch (e) {} bridge = null; } }
 
+  // --- keyboard mode (no mouse needed) ---
+  function currentStatus() {
+    if (ended) return ['Ended', ''];
+    if (inRoom) return ['Connected', 'ok'];
+    if (extMode) return (bridge && bridge.partner) ? ['Connected', 'ok'] : ['Connecting you', 'warn'];
+    return ['Searching', 'warn'];
+  }
+  function disarmEsc(restore) {
+    if (el.sure) el.sure.hidden = true;
+    if (escTimer) { clearTimeout(escTimer); escTimer = null; }
+    var was = escArmUntil > 0; escArmUntil = 0;
+    if (restore && was && alive && !el.form.hidden) { var s = currentStatus(); status(s[0], s[1]); }
+  }
+  function armOrConfirm() {
+    if (Date.now() < escArmUntil) { disarmEsc(false); nextChat(); return; }
+    escArmUntil = Date.now() + 2000;
+    if (el.sure) el.sure.hidden = false; // the "sure?" confirm button next to Next
+    status('Esc again to find a new stranger', 'warn');
+    if (escTimer) clearTimeout(escTimer);
+    escTimer = setTimeout(function () { disarmEsc(true); }, 2000); // not confirmed in 2s: first Esc is cancelled
+  }
+  function focusInput() { disarmEsc(true); try { el.txt.focus(); } catch (e) {} }
+  var keysDlg = $('#keys'), keysCloseBtn = $('#keysclose');
+  if (keysCloseBtn) keysCloseBtn.onclick = function () { if (keysDlg) keysDlg.close(); };
+  function showKeys() { if (keysDlg && keysDlg.showModal) { try { keysDlg.showModal(); } catch (e) {} } }
+  document.addEventListener('keydown', function (e) {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (el.dlg && el.dlg.open) return; // native Esc closes the report dialog
+    if (keysDlg && keysDlg.open) { if (e.key === 'Escape') keysDlg.close(); return; }
+    var ae = document.activeElement;
+    var typing = ae === el.txt || ae === el.file || (ae && (ae.tagName === 'SELECT' || ae.tagName === 'INPUT'));
+    if (e.key === 'Escape') {
+      if (!el.find.hidden) { e.preventDefault(); cancelSearch(); return; } // searching: Esc cancels
+      if (el.form.hidden) return; // gate/ban screens: native behaviour is enough
+      e.preventDefault();
+      if (ended) { disarmEsc(false); nextChat(); return; } // chat already over: one Esc is enough
+      if (typing && ae === el.txt) { try { ae.blur(); } catch (x) {} } // first Esc leaves the text box…
+      armOrConfirm(); // …and arms (or confirms) Next
+      return;
+    }
+    if (typing || el.form.hidden) return; // letters/space type normally while typing
+    if (ae && ae.tagName === 'BUTTON') return; // Space/Enter activates the focused button natively
+    if (e.key === ' ' || e.key === 'Spacebar') {
+      e.preventDefault();
+      if (ended) { disarmEsc(false); nextChat(); } else focusInput();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (ended) { disarmEsc(false); nextChat(); } else focusInput();
+    } else if (e.key === 'n' || e.key === 'N') {
+      if (ended) { disarmEsc(false); nextChat(); } else armOrConfirm();
+    } else if (e.key === 'r' || e.key === 'R') {
+      if (!extMode || (bridge && bridge.partner)) { try { el.dlg.showModal(); } catch (x) {} }
+    } else if (e.key === '?' || e.key === 'h' || e.key === 'H') {
+      showKeys();
+    }
+  });
+
   // --- optional Cloudflare Turnstile (only rendered when a site key is configured) ---
   function initTurnstile() {
     WN.api('config').then(function (r) {
       publicCfg = r.data || {};
-      var key = publicCfg.turnstileSiteKey;
+      var key2 = publicCfg.turnstileSiteKey;
       var box = document.getElementById('ts');
-      if (!key || !box || !window.turnstile) return;
+      if (!key2 || !box || !window.turnstile) return;
       try {
         turnWidget = window.turnstile.render(box, {
-          sitekey: key, execution: 'execute', appearance: 'interaction-only',
-          callback: function (t) { turnToken = t; }
+          sitekey: key2, execution: 'execute', appearance: 'interaction-only',
+          callback: function (t) { turnTokenVal = t; }
         });
       } catch (e) { turnWidget = null; }
     });
@@ -74,74 +138,160 @@
   function turnstileToken() {
     if (!turnWidget || !window.turnstile) return Promise.resolve('');
     return new Promise(function (res) {
-      var done = false; var finish = function () { if (!done) { done = true; res(turnToken || ''); } };
+      var done = false; var finish = function () { if (!done) { done = true; res(turnTokenVal || ''); } };
       try {
-        turnToken = '';
-        window.turnstile.execute(turnWidget, { callback: function (t) { turnToken = t; finish(); } });
+        turnTokenVal = '';
+        window.turnstile.execute(turnWidget, { callback: function (t) { turnTokenVal = t; finish(); } });
       } catch (e) { finish(); }
       setTimeout(finish, 6000);
     });
   }
 
-  async function start() {
-    if (switching) return;
-    switching = true;
+  // --- Ably transport: lobby presence pairing + per-room channel ---
+  function connectAbly() {
+    if (ably) return ably;
+    var opts = { authUrl: '/api/ably-token', authMethod: 'POST', authHeaders: { 'x-device': WN.dev, 'x-uid': WN.uid } };
+    var ap = {};
+    if (usingFallback) ap.fallback = '1';
+    if (turnTokenVal) ap.turnstile = turnTokenVal;
+    if (Object.keys(ap).length) opts.authParams = ap;
+    ably = new Ably.Realtime(opts);
+    ably.connection.on('failed', function () {
+      if (!usingFallback) { // primary Ably key rejected: retry once with the fallback key
+        usingFallback = true;
+        try { ably.close(); } catch (e) {}
+        ably = null; lobby = null;
+        if (alive) { connectAbly(); enterLobby(); }
+      } else { status('Offline'); }
+    });
+    return ably;
+  }
+  function renderAbly(data, fromId) {
+    if (!data || !data.cid || !inRoom) return;
+    var id = 'm' + data.cid;
+    if (seen.has(id)) return; // own echo / history overlap: render + transcript only once
+    add({ id: id, me: data.f === myId, ty: data.ty, x: data.x });
+    transcript.push({ cid: data.cid, f: data.f || fromId, ty: data.ty, x: data.x, t: data.t || Date.now() });
+    if (transcript.length > 300) transcript.splice(0, transcript.length - 300);
+  }
+  function onRoomPresence(u) {
+    if (u.clientId === partnerId && (u.action === 'leave' || u.action === 'absent')) partnerLeft();
+  }
+  function partnerLeft() {
+    if (!inRoom || ended) return;
+    ended = true;
+    sys('The stranger has left.'); status('Ended');
+    el.txt.disabled = true; el.imgb.style.opacity = '.4'; el.next.textContent = 'New chat';
+  }
+  function clearOfferTimer() { if (offerTimer) { clearTimeout(offerTimer); offerTimer = null; } }
+  async function leaveRoomChan() {
+    if (!roomChan) return;
+    var ch = roomChan; roomChan = null;
+    try { await ch.presence.leave(); } catch (e) {}
+    try { ch.unsubscribe(); } catch (e) {}
+    try { await ch.detach(); } catch (e) {}
+  }
+  async function leaveCurrent() {
+    clearOfferTimer(); pendingOffer = null;
+    stopBridge(); extMode = false; stopExtWatch();
+    await leaveRoomChan();
+    roomId = null; partnerId = null; partnerDev = null; inRoom = false; transcript = [];
+  }
+  function enterChatState() {
+    inRoom = true; pendingOffer = null; clearOfferTimer(); stopExtWatch();
+    reset(); room = roomId;
+    show('chat'); sys('You are connected to a stranger. Say hello, and never share personal details.'); status('Connected', 'ok');
+    el.txt.disabled = false; el.file.disabled = false; el.imgb.style.opacity = '';
+    if (roomChan && roomChan.history) { // fill anything broadcast before we finished subscribing
+      roomChan.history({ limit: 50 }).then(function (h) {
+        h.items.slice().reverse().forEach(function (m) { if (m.name === 'msg') renderAbly(m.data, m.clientId); });
+      }).catch(function () {});
+    }
+  }
+  function schedulePair() {
+    if (pairTimer) return;
+    pairTimer = setTimeout(function () { pairTimer = null; tryPair(); }, 250);
+  }
+  async function tryPair() {
+    if (!alive || inRoom || pendingOffer || extMode || !lobby) return;
+    var members;
+    try { members = await lobby.presence.get(); } catch (e) { return; }
+    if (!alive || inRoom || pendingOffer || extMode) return; // state may have changed while awaiting
+    members.forEach(function (m) { if (m.data && m.data.dev) memberDevs[m.clientId] = m.data.dev; });
+    var pairs = window.WNCore.computePairs(members.map(function (m) { return m.clientId; }));
+    var mine = null, i;
+    for (i = 0; i < pairs.length; i++) if (pairs[i].a === myId || pairs[i].b === myId) mine = pairs[i];
+    if (!mine || mine.initiator !== myId) return; // the lower id initiates; we wait for their offer
+    var partner = mine.a === myId ? mine.b : mine.a;
+    if (offeredTo[partner] && Date.now() - offeredTo[partner] < 15000) return;
+    initiateOffer(partner);
+  }
+  async function initiateOffer(partner) {
+    var r = 'r' + rid(6);
+    pendingOffer = { room: r, to: partner }; offeredTo[partner] = Date.now();
+    roomId = r; partnerId = partner; partnerDev = memberDevs[partner] || null;
     try {
-      alive = true; gen++; reset(); show('find'); status('Searching', 'warn');
-      var tok = await turnstileToken();
-      var r = await WN.api('chat/join', { method: 'POST', body: tok ? { turnstile: tok } : {} });
-      if (blocked(r)) return;
-      if (r.status === 403 && r.data.turnstile) { status('Bot check failed'); sys('Bot check failed. Please press Next to try again.'); }
-      else if (!r.ok) status('Offline');
-      kickLoop();
-    } finally { switching = false; }
-  }
-  function kickLoop() { if (loopTimer) { clearTimeout(loopTimer); loopTimer = null; } genLoop(); }
-  async function genLoop() {
-    var myGen = gen;
-    if (alive && !document.hidden) { try { await poll(); } catch (e) {} }
-    if (!alive || gen !== myGen) return;
-    var delay = document.hidden ? 5000 : (failStreak ? Math.min(8000, 1500 * failStreak) : 1200);
-    loopTimer = setTimeout(genLoop, delay);
-  }
-  function poll() {
-    if (inflight) return inflight; // one sync at a time; manual polls join the same request
-    var myGen = gen;
-    inflight = (async function () {
-      try {
-        var r = await WN.api('chat/sync?room=' + (room || '') + '&after=' + encodeURIComponent(after));
-        if (gen !== myGen || !alive) return;
-        if (r.status === 0 || r.status >= 500) { failStreak = Math.min(failStreak + 1, 5); return; }
-        failStreak = 0;
-        if (blocked(r)) return;
-        var d = r.data || {};
-        if (d.status === 'waiting') {
-          if (extMode) return; // bridge conversation continues in the background tab logic below
-          status('Searching', 'warn');
-          if (d.ext && !extFailed && window.WNBridge) startBridge(d.ext);
-          return;
+      roomChan = ably.channels.get('wn-room-' + r);
+      await roomChan.attach();
+      roomChan.subscribe('accept', function (msg) {
+        if (pendingOffer && pendingOffer.room === r && msg.clientId === partner) enterChatState();
+      });
+      roomChan.subscribe('msg', function (msg) { renderAbly(msg.data, msg.clientId); });
+      roomChan.presence.subscribe(onRoomPresence);
+      await roomChan.presence.enter({ dev: WN.dev });
+      await lobby.publish('offer', { room: r, from: myId, to: partner });
+      offerTimer = setTimeout(async function () {
+        if (pendingOffer && pendingOffer.room === r) {
+          pendingOffer = null; await leaveRoomChan();
+          if (roomId === r) { roomId = null; partnerId = null; }
+          schedulePair();
         }
-        if (d.status === 'idle') {
-          if (room) { if (!ended) { ended = true; sys('The connection was lost.'); status('Ended'); el.txt.disabled = true; el.imgb.style.opacity = '.4'; el.next.textContent = 'New chat'; } }
-          else { var tk = await turnstileToken(); var jr = await WN.api('chat/join', { method: 'POST', body: tk ? { turnstile: tk } : {} }); if (blocked(jr)) return; }
-          return;
-        }
-        if (d.status === 'chat' || d.status === 'ended') {
-          if (extMode && d.status === 'chat') { // a real WhoNext user matched us meanwhile: prefer them
-            stopBridge(); extMode = false; el.file.disabled = false; el.imgb.style.opacity = '';
-            sys('A WhoNext user is available now — switching you to them.');
-          }
-          if (d.room !== room) { reset(); room = d.room; show('chat'); sys('You are connected to a stranger. Say hello, and never share personal details.'); status('Connected', 'ok'); }
-          (d.msgs || []).forEach(add);
-          if (d.status === 'ended' && !ended) {
-            ended = true; if (extMode) { stopBridge(); extMode = false; }
-            sys('The stranger has left.'); status('Ended'); el.txt.disabled = true; el.imgb.style.opacity = '.4'; el.next.textContent = 'New chat';
-          }
-        } else if (r.data && r.data.error) status('Offline');
-      } finally { inflight = null; }
-    })();
-    return inflight;
+      }, 8000);
+    } catch (e) { pendingOffer = null; await leaveRoomChan(); }
   }
+  async function onOffer(msg) {
+    var d = msg.data || {};
+    if (d.to !== myId || msg.clientId !== d.from || inRoom || pendingOffer || extMode) return;
+    roomId = d.room; partnerId = d.from;
+    try {
+      var ms = await lobby.presence.get();
+      ms.forEach(function (m) { if (m.data && m.data.dev) memberDevs[m.clientId] = m.data.dev; });
+    } catch (e) {}
+    partnerDev = memberDevs[partnerId] || null;
+    try {
+      roomChan = ably.channels.get('wn-room-' + roomId);
+      await roomChan.attach();
+      roomChan.subscribe('msg', function (m) { renderAbly(m.data, m.clientId); });
+      roomChan.presence.subscribe(onRoomPresence);
+      await roomChan.presence.enter({ dev: WN.dev });
+      enterChatState();
+      await roomChan.publish('accept', { room: roomId });
+    } catch (e) { await leaveRoomChan(); }
+  }
+  async function enterLobby() {
+    if (!ably || !alive) return;
+    try {
+      if (!lobby) {
+        lobby = ably.channels.get('wn-lobby');
+        lobby.subscribe('offer', function (msg) { onOffer(msg); });
+        lobby.presence.subscribe(function (u) {
+          if (u.clientId && u.data && u.data.dev) memberDevs[u.clientId] = u.data.dev;
+          schedulePair();
+        });
+      }
+      await lobby.attach();
+      await lobby.presence.enter({ dev: WN.dev });
+      waitingSince = Date.now(); extFailed = false;
+      startExtWatch(); schedulePair();
+    } catch (e) { status('Offline'); sys('Could not connect. Please press Next to retry.'); }
+  }
+  function startExtWatch() {
+    stopExtWatch();
+    extTimer = setInterval(function () {
+      if (alive && !inRoom && !extMode && !extFailed && extCfg && Date.now() - waitingSince > (extCfg.waitMs || 12000)) startBridge(extCfg);
+    }, 1000);
+  }
+  function stopExtWatch() { if (extTimer) { clearInterval(extTimer); extTimer = null; } }
 
   function startBridge(ext) {
     extMode = true; extFailed = true; // only try once per search, even if it fails
@@ -151,7 +301,7 @@
     try {
       bridge = new window.WNBridge.Bridge({
         wsUrl: ext.ws, channel: ext.channel,
-        onPartner: function (nick) {
+        onPartner: function () {
           status('Connected', 'ok'); el.txt.disabled = false;
           sys('You are connected to a community guest. Say hello, and never share personal details.');
         },
@@ -161,26 +311,49 @@
           if (!extMode) return;
           extMode = false; stopBridge();
           el.txt.disabled = false; el.file.disabled = false; el.imgb.style.opacity = '';
-          show('find'); status('Searching', 'warn');
+          waitingSince = Date.now(); show('find'); status('Searching', 'warn');
         }
       });
       bridge.start();
     } catch (e) { extMode = false; show('find'); status('Searching', 'warn'); }
   }
 
-  async function leave(keep) { stopBridge(); extMode = false; await WN.api('chat/leave', { method: 'POST', keepalive: !!keep }); }
-
-  el.next.onclick = async function () {
+  async function nextChat() {
     if (switching) return; // double-click / impatient double Next must not create two searches
-    switching = true; el.next.disabled = true;
-    alive = false; gen++;
-    try { await leave(); } catch (e) {}
-    switching = false;
-    start();
-  };
-  $('#stop').onclick = async function () { alive = false; gen++; await leave(); show('gate'); status('Ready'); };
-  window.addEventListener('pagehide', function () { if (alive) leave(true); });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && alive) { if (loopTimer) { clearTimeout(loopTimer); genLoop(); } } });
+    switching = true; el.next.disabled = true; disarmEsc(false);
+    try { await leaveCurrent(); } catch (e) {}
+    reset(); show('find'); status('Searching', 'warn');
+    alive = true; switching = false;
+    enterLobby();
+  }
+  async function cancelSearch() {
+    if (switching) return;
+    switching = true; alive = false; disarmEsc(false);
+    try { await leaveCurrent(); if (lobby) await lobby.presence.leave(); } catch (e) {}
+    switching = false; show('gate'); status('Ready');
+  }
+  async function start() {
+    if (switching) return;
+    switching = true;
+    try {
+      alive = true; reset(); show('find'); status('Searching', 'warn');
+      var cfgR = await WN.api('config');
+      var d = cfgR.data || {};
+      if (d.banned && blocked({ data: { banned: true, reason: d.banned.reason, until: d.banned.until } })) return;
+      if (d.maintenance && blocked({ data: { maintenance: true } })) return;
+      extCfg = d.ext || null;
+      turnTokenVal = await turnstileToken();
+      if (typeof Ably === 'undefined') { status('Offline'); sys('Realtime library could not be loaded.'); return; }
+      connectAbly();
+      await enterLobby();
+    } finally { switching = false; }
+  }
+
+  el.next.onclick = nextChat;
+  if (el.sure) el.sure.onclick = function () { disarmEsc(false); nextChat(); }; // click "sure?" = second Esc
+  $('#stop').onclick = cancelSearch;
+  window.addEventListener('pagehide', function () { if (ably) { try { ably.close(); } catch (e) {} } });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && alive && !inRoom && !extMode) schedulePair(); });
 
   el.form.onsubmit = async function (e) {
     e.preventDefault();
@@ -190,12 +363,10 @@
       if (bridge.send(t)) addLocal(t, true); else { el.txt.value = t; sys('The community guest is not available.'); }
       return;
     }
-    if (extMode) return; // bridge still connecting
-    var cid = rid(8);
-    var r = await WN.api('chat/send', { method: 'POST', body: { room: room, text: t, cid: cid } });
-    if (blocked(r)) return;
-    if (!r.ok) { if (!el.txt.value) el.txt.value = t; sys(r.data.error || 'Message not sent.'); }
-    poll();
+    if (extMode || !inRoom || !roomChan) return; // bridge still connecting, or not paired yet
+    var data = { cid: rid(8), f: myId, ty: 't', x: t, t: Date.now() };
+    try { await roomChan.publish('msg', data); renderAbly(data, myId); }
+    catch (err) { if (!el.txt.value) el.txt.value = t; sys('Message not sent.'); }
   };
   el.txt.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); el.form.requestSubmit(); } });
   el.txt.addEventListener('input', function () { el.txt.style.height = 'auto'; el.txt.style.height = Math.min(el.txt.scrollHeight, 110) + 'px'; });
@@ -219,15 +390,21 @@
     var f = el.file.files[0]; el.file.value = '';
     if (!f || ended) return;
     if (extMode) return sys('Images are not available with community guests.');
+    if (!inRoom || !roomChan) return sys('You are not connected to a chat yet.');
     if (!/^image\//.test(f.type)) return sys('Please choose an image file.');
     if (f.size > 12 * 1024 * 1024) return sys('That image is too large. Please choose a smaller one.');
+    var cid = rid(8);
     try {
       status('Uploading', 'warn');
-      var r = await WN.api('chat/upload', { method: 'POST', body: { room: room, image: await shrink(f), cid: rid(8) } });
+      var r = await WN.api('chat/upload', { method: 'POST', body: { image: await shrink(f), cid: cid } });
       if (blocked(r)) return;
-      if (!r.ok) sys(r.data.error || 'Image upload failed.');
-    } catch (e) { sys('That image could not be processed.'); }
-    status('Connected', 'ok'); poll();
+      if (!r.ok || !r.data.url) { sys(r.data.error || 'Image upload failed.'); }
+      else {
+        var data = { cid: cid, f: myId, ty: 'i', x: r.data.url, t: Date.now() };
+        await roomChan.publish('msg', data); renderAbly(data, myId);
+      }
+    } catch (e) { sys('That image could not be processed or sent.'); }
+    var s = currentStatus(); status(s[0], s[1]);
   };
 
   el.rep.onclick = function () { el.dlg.showModal(); };
@@ -236,13 +413,18 @@
     el.dlg.close();
     if (extMode && bridge && bridge.partner) {
       var r = await WN.api('chat/reportExt', { method: 'POST', body: {
-        nick: bridge.partner, channel: bridge.channel, reason: $('#rs').value,
+        id: 'rep' + rid(8), nick: bridge.partner, channel: bridge.channel, reason: $('#rs').value,
         msgs: bridge.evidence.slice(-40)
       }});
       sys(r.ok ? 'Report sent. Our moderators will review it. You can press Next to leave.' : (r.data.error || 'Report could not be sent.'));
       return;
     }
-    var r2 = await WN.api('chat/report', { method: 'POST', body: { room: room, reason: $('#rs').value } });
+    var msgs = transcript.slice(-40).map(function (m) {
+      return { w: m.f === myId ? 'reporter' : 'reported', ty: m.ty, x: m.x, t: m.t };
+    });
+    var r2 = await WN.api('chat/report', { method: 'POST', body: {
+      id: 'rep' + rid(8), room: roomId, reason: $('#rs').value, targetDev: partnerDev, msgs: msgs
+    }});
     sys(r2.ok ? 'Report sent. Our moderators will review it. You can press Next to leave.' : (r2.data.error || 'Report could not be sent.'));
   };
 

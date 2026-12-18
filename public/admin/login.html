@@ -5,6 +5,6 @@
 const f=document.getElementById('lf');
 if(sessionStorage.getItem('wn_adm'))location.replace('/admin');
 f.onsubmit=async e=>{e.preventDefault();const b=document.getElementById('lb'),er=document.getElementById('er');b.disabled=true;er.textContent='';
-const r=await WN.api('admin/login',{method:'POST',body:{username:u.value.trim(),password:p.value}});
+const r=await WN.api('admin/login',{method:'POST',body:{username:document.getElementById('u').value.trim(),password:document.getElementById('p').value}});
 if(r.ok&&r.data.token){sessionStorage.setItem('wn_adm',r.data.token);location.replace('/admin')}else{er.textContent=r.data.error||'Could not sign in. Try again.';b.disabled=false}};
 </script></body></html>

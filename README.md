@@ -1,140 +1,147 @@
 # WhoNext Chat
 
-Anonymous random stranger chat. Plain HTML/CSS/JS front end + one Vercel serverless
-function (`api/[...path].js`). No build step, **no `.env` files** — all configuration
+Anonymous random stranger chat. Plain HTML/CSS/JS front end + Vercel serverless
+functions (`api/`). No build step, **no `.env` files** — all configuration
 (including secrets) is hardcoded in `api/_lib/config.js` by owner decision, so
 **keep this repository private**.
 
 ## Flow
 Visit site → Start chatting → wait for a match → chat (text + images) → Next.
-If no WhoNext user is available for a while, an optional external-community
-fallback can connect you with a volunteer from a public chat network
-(see "External community fallback" below). The user journey does not change.
+If no WhoNext user pairs within a configurable wait, an optional
+external-community fallback can connect you with a volunteer from a public
+chat network (see below). The user journey does not change.
+
+## Architecture (Ably realtime + temporary serverless datastore)
+There is **no persistent database** (owner decision). Realtime transport runs
+directly between browsers and Ably; the serverless functions only sign Ably
+tokens, proxy image uploads to ImgBB, and serve config/admin from a
+**temporary per-instance in-memory datastore**. Temp data (bans, reports,
+settings, rate-limit counters) may be lost on cold starts and can differ
+between concurrent serverless instances. Reports are additionally published
+to the Ably `wn-admin` channel so the dashboard can recover recent ones from
+Ably history (retention is limited by your Ably plan).
+
+- **Matching:** browsers join the `wn-lobby` Ably presence channel. Pairing is
+  deterministic over the presence member list (sorted ids, consecutive pairs,
+  lower id initiates — `public/assets/pairing.js`); the initiator creates a
+  `wn-room-<id>` channel and offers it; the partner accepts by joining.
+  Presence signals leaving instantly. No server match state exists.
+- **Messaging:** room channels on Ably (ordered delivery, history catch-up on
+  join). Every message carries a client id (`cid`); the client renders its own
+  message once and ignores the Ably echo by cid, so retries/echoes never
+  duplicate. The client keeps a local transcript for report evidence.
+- **Tokens:** `POST /api/ably-token` signs an Ably token request server-side
+  (primary key, automatic fallback key if the browser reports auth failure).
+  Ably keys never reach browsers. NOTE: this Ably version does not match
+  `wn-*` capability patterns for publish, so user tokens use channel `"*"`
+  with subscribe/publish/presence/history; server-side publishes use explicit
+  channel capabilities with an identified client.
+- **Routing:** exact-path function files (`api/config.js`, `api/chat/upload.js`,
+  `api/admin/login.js`, …) delegate to one shared handler (`api/_lib/handler.js`).
+  A single catch-all `api/[...path].js` was tested on Vercel and only matched
+  single-segment paths (`/api/admin/login` 404'd at the edge), hence per-route files.
 
 ## Deploy (Vercel)
-1. Create a free Firebase project → Build → Realtime Database → Create database.
-   The app talks to it over the REST API from the serverless function only.
-2. Open `api/_lib/config.js` and set:
-   - `FIREBASE_DB_URL` = your database URL (e.g. `https://xxxx-default-rtdb.firebaseio.com`)
-   - `FIREBASE_SECRET` = Project settings → Service accounts → Database secrets
-     (keeps the database private; strongly recommended).
-3. Push this folder to a **private** GitHub repo and import it in Vercel
-   (Framework: Other). Deploy.
+1. Push to a **private** GitHub repo **or** deploy the folder directly with the CLI.
+2. No Firebase/database setup is needed anymore. Ably keys are hardcoded in
+   `api/_lib/config.js` (`ABLY_KEY`, `ABLY_KEY_FALLBACK`); admin credentials are
+   hardcoded there too, stored only as a base64 `name=value` blob
+   (`ADMIN_CREDS_B64`) and decoded in server memory at load.
+3. From a copy of this folder (without `.git`/`.vercel`):
+   `vercel deploy --prod --yes` — the folder name becomes the project name
+   (folder `whonextchat-test` → `https://whonextchat-test.vercel.app`).
 
-**Production storage rule:** `FIREBASE_DB_URL` is empty in this repo right now.
-Deployed without it, every API route returns `503` ("Server storage is not
-configured") instead of silently falling back to in-memory storage. That is
-deliberate: serverless instances do not share memory, so an in-memory fallback
-makes matching quietly break in production. In-memory storage is used **only**
-for local development/tests outside Vercel production. Set the Firebase URL
-before deploying.
-
-**Deployment status of this snapshot:** the code is tested locally (below), but
-it has **not** been deployed or verified on Vercel by the maintainers of this
-snapshot. `vercel build` could not run because the CLI could not retrieve
-project settings for the existing `.vercel` link. Before going live: fix/link
-the Vercel project (`vercel link` or remove `.vercel` and re-import), deploy a
-**preview**, then smoke-test matching between two browsers, image upload,
-reports, bans and admin login on the preview URL.
+**Deployment status:** the `whonextchat-test` project is live on Vercel
+(production). The older `whonextchat.vercel.app` still runs the pre-Ably code
+and is **not** connected to the GitHub repo — use `whonextchat-test` going forward.
 
 ## Local development & tests
-- `npm test` — 17 integration tests against the real API handler over local
-  HTTP (matching incl. 20 concurrent joins, simultaneous Next, message
-  dedupe/ordering, partner/queue staleness, rate limits, report + ban + unban,
-  admin lockout, maintenance/settings, image validation, external reports,
-  Turnstile gating, IRC bridge protocol, and the production-storage guard).
-  No Firebase or internet needed. Note: the valid-image happy path calls the
-  real ImgBB API and is therefore not exercised by the automated tests.
-- Or run `vercel dev` (local emulator; in-memory storage is allowed there only).
+- `npm test` — 12 tests (handler integration over local HTTP with Ably
+  publish/history disabled, token-signature verification against both keys,
+  pairing unit tests, IRC bridge protocol, keyboard flows against a fake
+  Ably). Live Ably exchange was verified separately against the real keys and
+  against the deployed token endpoint. The image happy-path calls the real
+  ImgBB API and is not exercised by automated tests.
 
 ## Where things are
-- Admin login: `/admin/login` (credentials in `api/_lib/config.js`), dashboard: `/admin`.
-  Login is rate-limited/locked per IP in Firebase; sessions are signed tokens (12 h).
-- ImgBB key, admin credentials, token secret: `api/_lib/config.js` (server-only,
-  never sent to browsers). Images are uploaded server-side only.
-- Ban checks run on every chat request by device ID (browser localStorage +
-  cookie) and IP address.
+- Admin login: `/admin/login`, dashboard: `/admin`. Credentials are in
+  `api/_lib/config.js` as the base64 blob `ADMIN_CREDS_B64`
+  (`admin_user=...&admin_pass=...`, decoded at runtime). Login is
+  rate-limited/locked per IP in the temp datastore; sessions are signed
+  tokens (12 h).
+- Ably keys, ImgBB key, token secret: `api/_lib/config.js` (server-only).
+  Images are uploaded server-side only; clients then publish the ImgBB URL
+  to the room channel.
+- Ban checks run on token/config requests by device ID (browser
+  localStorage + cookie) and IP. Bans live in the temp datastore (per
+  instance) and are also broadcast to the `wn-bans` Ably channel as a record.
 - Logo / favicon: `public/logo.svg`, `public/favicon.svg`
 - Developer info: `public/about.html`, `public/terms.html`, photo `public/assets/chitron.jpg`
 
+## Keyboard shortcuts (no mouse needed)
+- `Space` / `Enter` (while not typing) — jump to the message box and start writing.
+- `Esc` **twice within 2 seconds** — find a new stranger (Next). One press only
+  arms it ("Esc again to find a new stranger" in the status pill, plus a
+  clickable `sure?` button next to Next in the composer); if 2 seconds pass,
+  it cancels.
+  Pressing `Esc` while typing first leaves the text box.
+- `N` twice — same as Esc twice.
+- Stranger has left: a single `Esc` / `Space` / `Enter` starts a new search.
+- While searching: `Esc` cancels back to the start screen.
+- `R` — report dialog. `?` — shortcuts help. `Enter` while typing sends.
+
 ## Reliability & safety behaviour
-- **Atomic matching:** a queue entry is claimed with a Firebase ETag
-  compare-and-swap, so two people can never be matched to the same partner and
-  simultaneous Start/Next clicks cannot create duplicate rooms. Rooms are
-  published with a multi-path update; losers of a race clean up after themselves.
-- **Lifecycle cleanup:** queue entries expire after 20 s, a vanished partner
-  ends the room after ~35 s without a heartbeat, and ended rooms (with their
-  messages and dedupe records) are wiped once both users leave or after a
-  5-minute grace period. After Next, the server only ever serves the room it
-  currently has for you — never a previous one.
-- **Messaging:** cursor-based polling (`after` = last message id), client-side
-  de-duplication, server-side idempotency keys per message (`cid`) so retried
-  sends are acknowledged but not duplicated, adaptive poll backoff, drafts are
-  restored if a send fails.
-- **Rate limits (stored in Firebase, so they hold across instances):** sends,
-  joins per IP/device, uploads, reports, admin login lockout.
-- **Reports & retention:** report evidence (last 40 messages) is kept for
-  review for up to 90 days (`REPORT_RETENTION_DAYS` in config), then dropped
-  automatically in small batches. One open report per reporter per room.
-  Admins can resolve/dismiss/reopen, ban by device and/or IP (temporary or
-  permanent), delete a report and its evidence, and toggle maintenance,
-  image sharing, announcements and the external fallback. Ban changes take
-  effect on other serverless instances within ~10 s (short read cache).
+- **Lifecycle:** pairing uses presence, so a closed tab frees the partner
+  immediately; offers time out after 8 s and re-pair. After Next, the client
+  only ever renders the room Ably currently has for it — never a previous one.
+- **Rate limits (temp datastore):** token requests per IP/uid, uploads,
+  reports, admin login lockout. Counters are per-instance by design (see above).
+- **Reports & retention:** the client's local transcript (last 40 messages)
+  is sent with the report; reports are kept in the temp datastore and in
+  Ably `wn-admin` history (plan-limited retention). One report id per submit
+  (client-generated) is de-duplicated server-side. Admins can
+  resolve/dismiss/reopen, ban by device and/or IP (temporary or permanent),
+  delete a report, and toggle maintenance, image sharing, announcements and
+  the external fallback. Ban changes apply instantly on the instance that
+  set them and are published to `wn-bans` as a record.
 - **Images:** client shrinks to ≤1280 px JPEG; the server additionally checks
-  the data-URL type against the actual file signature (magic bytes), enforces
-  a 3 MB decoded limit, rate-limits, and only accepts ImgBB `i.ibb.co` URLs.
-- **Bot check (optional):** Cloudflare Turnstile is wired up but disabled
-  until you create a widget and paste its site key + secret into
-  `api/_lib/config.js` (`TURNSTILE_SITEKEY` / `TURNSTILE_SECRET`). When a
-  secret is configured, joins without a valid token are rejected.
+  data-URL type vs file signature (magic bytes), enforces a 3 MB decoded
+  limit, rate-limits, and only accepts ImgBB `i.ibb.co` URLs.
+- **Bot check (optional):** Cloudflare Turnstile is wired into token issuance
+  but disabled until you create a widget and paste its site key + secret into
+  `api/_lib/config.js` (`TURNSTILE_SITEKEY` / `TURNSTILE_SECRET`).
 
 ## External community fallback ("always someone to talk to")
 Goal: when no WhoNext user is available, pair the visitor with a willing
 participant of another public chat network, in the same UI.
 
 What was investigated (December 2026):
-- **Matrix (matrix.org):** guest registration was retired in January 2025 and
-  signup goes through account registration (MAS) — not usable anonymously.
-- **XMPP BOSH (e.g. jabber.de):** the BOSH endpoint works from browsers
-  (CORS `*`), but in-band registration is invitation/captcha-only
-  ("Public registration with captcha"), so an automated anonymous bridge
-  cannot create accounts there.
-- **IRC via public WebSocket gateways (KiwiIRC, Libera webchat):** reachable,
-  but gateways only allowlist their own webchat origins by design; a foreign
-  origin is rejected.
+- **Matrix (matrix.org):** guest registration retired Jan 2025 — not usable anonymously.
+- **XMPP BOSH (e.g. jabber.de):** endpoint works from browsers (CORS `*`), but
+  registration is invitation/captcha-only — no automated anonymous accounts.
+- **IRC via public WebSocket gateways (KiwiIRC, Libera webchat):** gateways
+  only allowlist their own webchat origins by design.
 
 What is implemented: a browser-side IRC bridge (`public/assets/ircbridge.js`)
-that uses a WebSocket IRC gateway. It joins a configured public channel, sees
-who is present, privately messages one member with an explanation, and only
-treats that member as the chat partner if they reply (opt-in). The socket
-lives in the browser tab, so it works with Vercel static hosting and needs no
-server-side persistence. It stays **off** until configured:
+over a WebSocket IRC gateway. It joins a configured public channel, privately
+messages a present member, and only treats that member as the partner if they
+reply (opt-in). It stays **off** until configured:
 
-1. Run a KiwiIRC `webircgateway` (one small binary) upstream to your chosen
-   IRC network, and allowlist your WhoNext origin, e.g.
-   `[allowed_origins] https://your-domain.vercel.app = *` — or use any gateway
-   that already allowlists your domain. See the KiwiIRC webircgateway docs.
-2. In `api/_lib/config.js` set `EXT.IRC_WS_URL` (e.g.
-   `wss://irc.example.org/webirc/websocket/`) and `EXT.IRC_CHANNEL`.
-3. In the admin dashboard (Site settings) enable
-   "External community fallback", or set `EXT.ENABLED_DEFAULT: true`.
-
-After `EXT.WAIT_MS` (default 12 s) without a WhoNext match, the visitor is
-offered a community guest; a real WhoNext match arriving meanwhile takes
-over. Images are unavailable in bridge chats; reports from bridge chats are
-stored as external reports with their evidence for admin review (device/IP
-bans still apply to the WhoNext side; the external nick is recorded).
-Until step 1–3 are done, the feature is dormant and matching behaves exactly
-as before.
+1. Run a KiwiIRC `webircgateway` upstream to your chosen IRC network and
+   allowlist your WhoNext origin — or use any gateway that allows your domain.
+2. In `api/_lib/config.js` set `EXT.IRC_WS_URL` and `EXT.IRC_CHANNEL`.
+3. Enable "External community fallback" in the admin dashboard or set
+   `EXT.ENABLED_DEFAULT: true`. After `EXT.WAIT_MS` (default 12 s) without a
+   pair, a community guest is tried; a real WhoNext pair arriving meanwhile
+   takes over. Images are unavailable in bridge chats.
 
 ## Notes
-- Keep the repository private: the admin password, token secret and ImgBB key
-  are hardcoded as requested.
+- Keep the repository private: admin credentials, Ably keys, token secret and
+  the ImgBB key are hardcoded as requested. The admin credentials appear in
+  source only as the base64 blob `ADMIN_CREDS_B64`.
 - Device bans stop casual evasion only; a user who clears browser data gets a
-  new device ID (IP bans still apply).
-- Chats are deleted when both users leave. Reported chats keep the last 40
-  messages in the report for review (max 90 days).
-- Firebase rules: with `FIREBASE_SECRET` set the REST calls are fully
-  authorized. Without a secret your database rules must explicitly allow the
-  paths the API uses (`u/`, `q/`, `r/`, `m/`, `c/`, `rep/`, `ban/`, `cfg/`,
-  `rl/`, `lg/`, `repby/`) — a locked-down "secret only" setup is recommended.
+  new device ID (IP bans still apply). Temp-datastore bans do not survive
+  cold starts — re-apply after a cold start if needed.
+- Chats are not stored server-side at all; only report evidence (last 40
+  messages, from the reporter's client transcript) is retained, subject to
+  the temp datastore / Ably history retention above.
