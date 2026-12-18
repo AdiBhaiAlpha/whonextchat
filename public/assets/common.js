@@ -19,7 +19,12 @@
       var h = { 'content-type': 'application/json', 'x-device': dev, 'x-uid': uid };
       if (o.admin) h.authorization = 'Bearer ' + (sessionStorage.getItem('wn_adm') || '');
       try {
-        var r = await fetch('/api/' + p, { method: o.method || 'GET', headers: h, body: o.body ? JSON.stringify(o.body) : undefined, keepalive: !!o.keepalive });
+        var ctl = ('AbortController' in window) ? new AbortController() : null;
+        var timer = ctl ? setTimeout(function () { ctl.abort(); }, o.timeout || 12000) : null;
+        var r;
+        try {
+          r = await fetch('/api/' + p, { method: o.method || 'GET', headers: h, body: o.body ? JSON.stringify(o.body) : undefined, keepalive: !!o.keepalive, signal: ctl ? ctl.signal : undefined });
+        } finally { if (timer) clearTimeout(timer); }
         var d = {}; try { d = await r.json(); } catch (e) {}
         return { ok: r.ok, status: r.status, data: d };
       } catch (e) { return { ok: false, status: 0, data: {} }; }

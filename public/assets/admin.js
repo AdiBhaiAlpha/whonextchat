@@ -24,7 +24,7 @@
 
   function openChat(r) {
     db.replaceChildren(
-      h('h3', {}, 'Chat evidence'), h('p', { class: 'fine' }, fmt(r.t) + ' - ' + r.reason),
+      h('h3', {}, 'Chat evidence'), h('p', { class: 'fine' }, fmt(r.t) + ' - ' + r.reason + (r.ext ? ' - external community chat with ' + ((r.target && r.target.ext) || 'guest') : '')),
       h('div', { class: 'tx' }, (r.msgs || []).length ? r.msgs.map(function (m) {
         var body = m.ty === 'i' && /^https:\/\/i\.ibb\.co\//.test(m.x) ? h('a', { href: m.x, target: '_blank', rel: 'noopener' }, h('img', { src: m.x, alt: 'Shared image' })) : m.x;
         return h('div', { class: 'b ' + (m.w === 'reported' ? 'st' : 'me') }, body, h('small', {}, (m.w === 'reported' ? 'Reported user' : 'Reporter') + ' - ' + fmt(m.t)));
@@ -65,7 +65,8 @@
         h('button', { class: 'btn btn-m sm', onclick: function () { openBan({ dev: tg.d, ip: tg.i, reportId: r.id }); } }, 'Suspend / ban'),
         r.status !== 'resolved' ? h('button', { class: 'btn btn-o sm', onclick: async function () { await post('admin/report', { id: r.id, status: 'resolved' }); load(); } }, 'Resolve') : null,
         r.status === 'open' ? h('button', { class: 'btn btn-o sm', onclick: async function () { await post('admin/report', { id: r.id, status: 'dismissed' }); load(); } }, 'Dismiss') : null,
-        r.status !== 'open' ? h('button', { class: 'btn btn-o sm', onclick: async function () { await post('admin/report', { id: r.id, status: 'open' }); load(); } }, 'Reopen') : null));
+        r.status !== 'open' ? h('button', { class: 'btn btn-o sm', onclick: async function () { await post('admin/report', { id: r.id, status: 'open' }); load(); } }, 'Reopen') : null,
+        h('button', { class: 'btn btn-o sm', onclick: async function () { if (window.confirm('Delete this report and its evidence permanently?')) { await post('admin/report', { id: r.id, action: 'delete' }); load(); } } }, 'Delete')));
   }
 
   function render() {
@@ -95,12 +96,16 @@
       var c = D.cfg || {};
       var an = h('input', { type: 'text', maxlength: 300, value: c.announcement || '', placeholder: 'Shown as a banner on the site (leave empty for none)' });
       var mt = h('input', { type: 'checkbox', checked: !!c.maintenance }), im = h('input', { type: 'checkbox', checked: c.images !== false });
+      var extOn = D.ext ? D.ext.enabled : false;
+      var ex = h('input', { type: 'checkbox', checked: extOn });
+      var extNote = D.ext && !D.ext.urlSet ? ' (no gateway URL set in config.js — bridge stays off)' : '';
       var msg = h('div', { class: 'fine', style: 'margin-top:10px' });
       p.append(h('label', { class: 'f' }, 'Announcement banner'), an,
         h('label', { class: 'chk' }, mt, h('span', {}, 'Maintenance mode (blocks new chats)')),
         h('label', { class: 'chk', style: 'margin-top:-6px' }, im, h('span', {}, 'Allow image sharing in chats')),
+        h('label', { class: 'chk', style: 'margin-top:-6px' }, ex, h('span', {}, 'External community fallback when no WhoNext user is available' + extNote)),
         h('button', { class: 'btn btn-k', onclick: async function () {
-          var r = await post('admin/settings', { announcement: an.value, maintenance: mt.checked, images: im.checked });
+          var r = await post('admin/settings', { announcement: an.value, maintenance: mt.checked, images: im.checked, ext: ex.checked });
           msg.textContent = r.ok ? 'Settings saved.' : 'Could not save settings.';
         } }, 'Save settings'), msg);
     }
