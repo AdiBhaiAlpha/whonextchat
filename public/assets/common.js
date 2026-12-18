@@ -38,7 +38,13 @@
   });
 
   var n = document.getElementById('notice');
-  if (n) WN.api('config').then(function (r) {
-    if (r.data && r.data.announcement) { n.textContent = r.data.announcement; n.hidden = false; }
-  });
+  function applyConfig(d) {
+    if (n && d.announcement) { n.textContent = d.announcement; n.hidden = false; }
+    var on = document.getElementById('onlineNow');
+    if (on && typeof d.online === 'number') { on.textContent = '● ' + d.online + ' online now'; on.hidden = false; }
+  }
+  if (n) {
+    WN.api('config').then(function (r) { if (r.data) applyConfig(r.data); });
+    if (document.getElementById('onlineNow')) setInterval(function () { WN.api('config').then(function (r) { if (r.data) applyConfig(r.data); }); }, 30000);
+  }
 })();

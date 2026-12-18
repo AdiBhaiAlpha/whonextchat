@@ -1,41 +1,53 @@
 // Shared handler for every /api/* route (exact-path entry files in api/ delegate here).
-// Realtime (matching presence, rooms, messages) runs client↔Ably directly;
-// this function only signs Ably tokens, proxies image uploads to ImgBB, and
-// serves config/admin/reports/bans from a TEMPORARY per-instance datastore
-// (owner decision: no persistent/active database). Temp data (bans, reports,
-// settings, rate-limit counters) lives in this process's memory and may be
-// lost on cold start or differ between concurrent instances — reports are
-// additionally published to the Ably `wn-admin` channel so the dashboard can
-// recover recent ones from Ably history. Confirmed tradeoff, by design.
+// Data layer: Firebase Realtime Database (hardcoded config, `whonext` namespace)
+// for presence/online count, matchmaking, bans, reports and settings.
+// Transport layer: Ably room channels carry the actual chat messages.
+// The only ephemeral state left in this process is short-window rate-limit
+// counters and a 10s ban/online read cache.
 const crypto = require('crypto');
-const C = require('./config'), A = require('./auth');
+const C = require('./config'), A = require('./auth'), FB = require('./firebase');
 const L = C.LIMITS;
 const now = () => Date.now();
 const key = s => String(s || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
 const rid = (n) => crypto.randomBytes(n || 8).toString('hex');
-const NO_ABLY = !!process.env.WN_NO_ABLY_PUBLISH; // tests: stay offline/local-only
+const ROOM_ID = () => 'r' + now().toString(36) + rid(4);
+const REPORT_REASONS = ['Harassment or abuse', 'Sexual or explicit content', 'Spam or scam', 'Possible minor', 'Hate or violence', 'Other'];
+const QUEUE_TTL = 30000, PRESENCE_TTL = 45000;
 
-const DB = global.__wnTemp || (global.__wnTemp = {
-  bans: {}, reports: [], cfg: {}, rl: {}, loginFails: {}, tsOk: {},
-  ablyTok: null // cached server token {token, exp}
-});
-
-// ---------- temporary datastore helpers (per-instance, ephemeral) ----------
+const temp = global.__wnTemp || (global.__wnTemp = { rl: {}, tsOk: {}, banCache: {}, onlineCache: null });
 function rateLimit(bucket, limit, windowMs) {
   const w = Math.floor(now() / windowMs) * windowMs;
-  let r = DB.rl[bucket];
-  if (!r || r.w !== w) r = DB.rl[bucket] = { n: 0, w };
+  let r = temp.rl[bucket];
+  if (!r || r.w !== w) r = temp.rl[bucket] = { n: 0, w };
   if (r.n >= limit) return false;
   r.n++; return true;
 }
-function banOf(dev, ip) {
+async function banOf(dev, ip) {
   for (const bk of ['d_' + key(dev), 'i_' + key(ip)]) {
-    const e = DB.bans[bk];
-    if (e && (!e.until || e.until > now())) return e;
+    let e = temp.banCache[bk];
+    if (!e || e.t < now() - 10000) e = temp.banCache[bk] = { t: now(), v: await FB.get('bans/' + bk) };
+    if (e.v && (!e.v.until || e.v.until > now())) return e.v;
   }
   return null;
 }
-const REPORT_REASONS = ['Harassment or abuse', 'Sexual or explicit content', 'Spam or scam', 'Possible minor', 'Hate or violence', 'Other'];
+async function getCfg() { return (await FB.get('cfg')) || {}; }
+async function countOnline(force) {
+  if (!force && temp.onlineCache && temp.onlineCache.t > now() - 3000) return temp.onlineCache.n;
+  const pres = (await FB.get('presence')) || {};
+  const stale = [];
+  let n = 0;
+  for (const [k, v] of Object.entries(pres)) {
+    if (v && v.t > now() - PRESENCE_TTL) n++; else stale.push(k);
+  }
+  if (stale.length) { const upd = {}; stale.slice(0, 25).forEach(k => { upd['presence/' + k] = null; }); FB.multi(upd).catch(() => {}); }
+  temp.onlineCache = { t: now(), n };
+  return n;
+}
+function extPublic(cfg) {
+  const enabled = cfg.ext !== undefined ? !!cfg.ext : !!C.EXT.ENABLED_DEFAULT;
+  return (enabled && !!C.EXT.IRC_WS_URL) ? { ws: C.EXT.IRC_WS_URL, channel: C.EXT.IRC_CHANNEL, waitMs: C.EXT.WAIT_MS || 12000 } : null;
+}
+function validId(c) { return /^[a-f0-9]{16,64}$/i.test(c.dev || '') && /^[a-f0-9]{16,80}$/i.test(c.uid || ''); }
 function sanitizeMsgs(list) {
   return (Array.isArray(list) ? list : []).slice(-40).map(m => ({
     w: m && (m.w === 'reported' || m.w === 'target') ? 'reported' : 'reporter',
@@ -45,7 +57,7 @@ function sanitizeMsgs(list) {
   }));
 }
 
-// ---------- Ably ----------
+// ---------- Ably token signing/exchange (primary key, then fallback) ----------
 function ablyKeys() {
   return [C.ABLY_KEY, C.ABLY_KEY_FALLBACK].filter(Boolean).map(k => {
     const i = k.indexOf(':'), keyName = i > 0 ? k.slice(0, i) : k, secret = i > 0 ? k.slice(i + 1) : '';
@@ -59,67 +71,29 @@ function signTokenRequest(k, clientId, capabilityObj, ttl) {
     clientId: String(clientId || 'wn-anon').slice(0, 128),
     timestamp: now(), nonce: C._randomNonce()
   };
-  // Ably signing string: each field on its own line, trailing newline after nonce; base64 HMAC-SHA256.
   const s = [tr.keyName, tr.ttl, tr.capability, tr.clientId, tr.timestamp, tr.nonce].join('\n') + '\n';
   tr.mac = crypto.createHmac('sha256', k.secret).update(s).digest('base64');
   return tr;
 }
-async function exchangeToken(k, tr) {
-  const r = await fetch('https://rest.ably.io/keys/' + encodeURIComponent(k.keyName) + '/requestToken', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(tr),
-    signal: AbortSignal.timeout(8000)
-  });
-  if (!r.ok) throw new Error('ably token ' + r.status);
-  return r.json();
-}
-async function getToken(clientId, capabilityObj, fallbackOnly) {
-  const keys = ablyKeys();
-  const ordered = fallbackOnly ? keys.slice().reverse() : keys;
+async function getToken(clientId, capabilityObj) {
   let lastErr;
-  for (const k of ordered) {
-    try { return await exchangeToken(k, signTokenRequest(k, clientId, capabilityObj)); }
-    catch (e) { lastErr = e; }
+  for (const k of ablyKeys()) {
+    try {
+      const r = await fetch('https://rest.ably.io/keys/' + encodeURIComponent(k.keyName) + '/requestToken', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(signTokenRequest(k, clientId, capabilityObj)),
+        signal: AbortSignal.timeout(8000)
+      });
+      if (!r.ok) throw new Error('ably token ' + r.status);
+      return await r.json();
+    } catch (e) { lastErr = e; }
   }
   throw lastErr || new Error('no Ably key configured');
 }
-// Cached server token for REST publish/history (explicit channels only).
-async function serverToken() {
-  if (DB.ablyTok && DB.ablyTok.exp > now() + 60000) return DB.ablyTok.token;
-  const cap = { 'wn-admin': ['publish', 'subscribe', 'history'], 'wn-bans': ['publish', 'subscribe', 'history'], 'wn-lobby': ['history'] };
-  const t = await getToken('whonext-server', cap);
-  DB.ablyTok = { token: t.token, exp: t.expires || now() + 3000000 };
-  return t.token;
-}
-async function ablyPublish(channel, name, data) {
-  if (NO_ABLY) return false;
-  try {
-    const token = await serverToken();
-    const r = await fetch('https://rest.ably.io/channels/' + encodeURIComponent(channel) + '/messages', {
-      method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
-      body: JSON.stringify({ name, data }), signal: AbortSignal.timeout(8000)
-    });
-    return r.ok;
-  } catch (e) { return false; }
-}
-async function ablyHistory(channel, limit) {
-  if (NO_ABLY) return [];
-  try {
-    const token = await serverToken();
-    const r = await fetch('https://rest.ably.io/channels/' + encodeURIComponent(channel) + '/history?limit=' + (limit || 100), {
-      headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(8000)
-    });
-    if (!r.ok) return [];
-    const items = await r.json();
-    return Array.isArray(items) ? items : [];
-  } catch (e) { return []; }
-}
-
 async function turnstileOk(token, ip, dev, uid) {
   if (!C.TURNSTILE_SECRET) return true;
-  // Renewals reuse the SDK auth flow (stale single-use tokens): accept a recent
-  // successful verification for this uid+dev instead of re-verifying.
   const okKey = key(uid) + '_' + key(dev);
-  if (DB.tsOk[okKey] && DB.tsOk[okKey] > now() - 50 * 60000) return true;
+  if (temp.tsOk[okKey] && temp.tsOk[okKey] > now() - 50 * 60000) return true;
   if (!token) return false;
   try {
     const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
@@ -127,25 +101,112 @@ async function turnstileOk(token, ip, dev, uid) {
       signal: AbortSignal.timeout(5000)
     });
     const j = await r.json().catch(() => ({}));
-    if (r.ok && j.success === true) { DB.tsOk[okKey] = now(); return true; }
+    if (r.ok && j.success === true) { temp.tsOk[okKey] = now(); return true; }
     return false;
   } catch (e) { return false; }
 }
 
-function extPublic() {
-  const enabled = DB.cfg.ext !== undefined ? !!DB.cfg.ext : !!C.EXT.ENABLED_DEFAULT;
-  return (enabled && !!C.EXT.IRC_WS_URL) ? { ws: C.EXT.IRC_WS_URL, channel: C.EXT.IRC_CHANNEL, waitMs: C.EXT.WAIT_MS || 12000 } : null;
+// ---------- matchmaking (Firebase queue + ETag CAS claim) ----------
+async function fbLeave(uid) {
+  const u = await FB.get('users/' + uid);
+  await FB.del('queue/' + uid);
+  await FB.del('users/' + uid);
+  await FB.del('presence/' + uid);
+  if (u && u.room) {
+    const r = await FB.get('rooms/' + u.room);
+    if (r && !r.ended) await FB.patch('rooms/' + u.room, { ended: now() });
+    else if (r) await FB.del('rooms/' + u.room);
+  }
+  return u || null;
 }
-function validId(c) { return /^[a-f0-9]{16,64}$/i.test(c.dev || '') && /^[a-f0-9]{16,80}$/i.test(c.uid || ''); }
+async function tryMatchFB(uid, dev, ip, lastPartner, joinT) {
+  const qs = (await FB.get('queue')) || {};
+  const fresh = Object.entries(qs).filter(([k, v]) => k !== uid && v && v.dev !== dev && v.t > now() - QUEUE_TTL)
+    .sort((a, b) => a[1].t - b[1].t);
+  // Prefer someone new; only rematch the previous partner if they are the only
+  // option and we have already waited a while.
+  let pool = fresh.filter(([k]) => k !== lastPartner);
+  if (!pool.length && now() - (joinT || 0) > 30000) pool = fresh;
+  for (const [k, qv] of pool.slice(0, 8)) {
+    const pu = await FB.get('users/' + k);
+    if (!pu || pu.room || pu.dev !== qv.dev) { await FB.del('queue/' + k); continue; }
+    const claim = await FB.transact('queue/' + k, cur => (cur && cur.dev === qv.dev && cur.t > now() - QUEUE_TTL) ? null : undefined);
+    if (!claim.committed) continue;
+    const rid2 = ROOM_ID();
+    const roomDoc = { a: k, b: uid, ad: pu.dev, ai: pu.ip, bd: dev, bi: ip, t: now() };
+    await FB.set('rooms/' + rid2, roomDoc);
+    const okP = await FB.transact('users/' + k, cur => (cur && !cur.room && cur.dev === pu.dev) ? Object.assign({}, cur, { room: rid2 }) : undefined);
+    if (!okP.committed) { await FB.del('rooms/' + rid2); continue; }
+    const okMe = await FB.transact('users/' + uid, cur => (cur && !cur.room) ? Object.assign({}, cur, { room: rid2 }) : undefined);
+    if (!okMe.committed) {
+      await FB.del('rooms/' + rid2);
+      await FB.transact('users/' + k, cur => (cur && cur.room === rid2) ? Object.assign({}, cur, { room: null }) : undefined);
+      return null;
+    }
+    await FB.del('queue/' + uid);
+    return { room: rid2, partnerId: k, partnerDev: pu.dev };
+  }
+  return null;
+}
+async function touchUser(uid, fields) {
+  await FB.transact('users/' + uid, cur => {
+    if (!cur) return undefined;
+    return (now() - (cur.t || 0) > 8000) ? Object.assign({}, cur, fields) : undefined;
+  });
+}
 
 async function chat(c, k) {
   if (!validId(c)) return [400, { error: 'Bad request' }];
-  const bn = banOf(c.dev, c.ip);
+  const bn = await banOf(c.dev, c.ip);
   if (bn) return [403, { banned: true, reason: bn.reason || '', until: bn.until || 0 }];
   const { uid, dev, ip, b } = c;
 
+  if (k === 'POST chat/match-join' || k === 'GET chat/match-status' || k === 'POST chat/match-leave' || k === 'POST chat/heartbeat') {
+    if (k === 'POST chat/match-leave') { await fbLeave(uid); return [200, { ok: true }]; }
+    if (k === 'POST chat/heartbeat') {
+      await FB.set('presence/' + uid, { t: now(), dev });
+      await touchUser(uid, { t: now() });
+      return [200, { ok: true, online: await countOnline(true) }];
+    }
+    if (k === 'POST chat/match-join') {
+      const cfg = await getCfg();
+      if (cfg.maintenance) return [503, { maintenance: true }];
+      if (!rateLimit('join/ip/' + ip, 30, 60000) || !rateLimit('join/dev/' + dev, 12, 60000)) return [429, { error: 'Too many requests. Please wait a minute.' }];
+      if (!(await turnstileOk(b.turnstile || '', ip, dev, uid))) return [403, { turnstile: true, error: 'Bot check failed. Please try again.' }];
+      const prev = await fbLeave(uid);
+      const lastPartner = /^[a-f0-9]{16,80}$/i.test(String(b.lastPartner || '')) ? String(b.lastPartner) : (prev && prev.lastPartner) || null;
+      const joinT = now();
+      await FB.set('users/' + uid, { room: null, t: joinT, joinT, dev, ip, lastPartner });
+      await FB.set('queue/' + uid, { t: joinT, dev });
+      await FB.set('presence/' + uid, { t: joinT, dev });
+      const m = await tryMatchFB(uid, dev, ip, lastPartner, joinT);
+      if (m) return [200, Object.assign({ status: 'matched' }, m)];
+      return [200, { status: 'waiting', online: await countOnline() }];
+    }
+    // GET chat/match-status (searching poll)
+    const u = await FB.get('users/' + uid);
+    if (!u) return [200, { status: 'idle' }];
+    await FB.set('presence/' + uid, { t: now(), dev });
+    if (u.room) {
+      const r = await FB.get('rooms/' + u.room);
+      const partnerId = r ? (r.a === uid ? r.b : r.a) : null;
+      const pu = partnerId ? await FB.get('users/' + partnerId) : null;
+      if (!r || !partnerId || !pu || pu.room !== u.room) {
+        if (r) await FB.patch('rooms/' + u.room, { ended: now() }).catch(() => {});
+        return [200, { status: 'ended', room: u.room }];
+      }
+      return [200, { status: 'matched', room: u.room, partnerId, partnerDev: r.a === uid ? r.bd : r.ad }];
+    }
+    await touchUser(uid, { t: now() });
+    await FB.transact('queue/' + uid, cur => (cur && now() - (cur.t || 0) > 8000) ? { t: now(), dev } : (cur ? undefined : { t: now(), dev }));
+    const m = await tryMatchFB(uid, dev, ip, u.lastPartner || null, u.joinT || now());
+    if (m) return [200, Object.assign({ status: 'matched' }, m)];
+    return [200, { status: 'waiting', online: await countOnline() }];
+  }
+
   if (k === 'POST chat/upload') {
-    if (DB.cfg.images === false) return [403, { error: 'Image sharing is turned off right now.' }];
+    const cfg = await getCfg();
+    if (cfg.images === false) return [403, { error: 'Image sharing is turned off right now.' }];
     const m = String(b.image || '').match(/^data:image\/(jpeg|png|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/);
     if (!m) return [400, { error: 'Image is missing or unsupported.' }];
     const b64 = m[2].replace(/\s/g, '');
@@ -174,7 +235,6 @@ async function chat(c, k) {
     if (!rateLimit('rep/' + dev, L.REPORT_PER_HOUR_DEV, 3600000)) return [429, { error: 'Too many reports. Please wait before reporting again.' }];
     const reason = REPORT_REASONS.includes(b.reason) ? b.reason : 'Other';
     const id = /^[a-z0-9_-]{6,40}$/i.test(String(b.id || '')) ? String(b.id) : 'rep' + rid(8);
-    if (DB.reports.some(r => r.id === id)) return [200, { ok: true, dup: true }];
     let rep;
     if (k.endsWith('reportExt')) {
       const nick = String(b.nick || '').replace(/[^\w^`{|}\[\]-]/g, '').slice(0, 30);
@@ -186,10 +246,8 @@ async function chat(c, k) {
       rep = { id, t: now(), room: String(b.room || '').slice(0, 40), reason, by: dev, byIp: ip, target: { d: targetDev }, status: 'open', msgs: sanitizeMsgs(b.msgs) };
     }
     rep.hist = [{ status: 'open', t: rep.t }];
-    DB.reports.unshift(rep);
-    if (DB.reports.length > 200) DB.reports.length = 200;
-    ablyPublish('wn-admin', 'report', rep).catch(() => {});
-    return [200, { ok: true }];
+    await FB.set('reports/' + id, rep); // set-by-id deduplicates retried submits
+    return [200, { ok: true, id }];
   }
   return [404, { error: 'Not found' }];
 }
@@ -197,75 +255,61 @@ async function chat(c, k) {
 async function admin(c, k) {
   const b = c.b;
   if (k === 'POST admin/login') {
-    const lk = key(c.ip), lock = DB.loginFails[lk];
+    const lk = 'lg/' + key(c.ip);
+    const lock = await FB.get(lk);
     if (lock && lock.until > now()) return [429, { error: 'Too many attempts. Try again in a few minutes.' }];
     const okU = A.safeEq(b.username, C.ADMIN_USER), okP = A.safeEq(b.password, C.ADMIN_PASS);
     if (!(okU && okP)) {
-      const n = ((lock && lock.until > now()) ? 0 : (lock ? lock.n || 0 : 0)) + 1;
-      DB.loginFails[lk] = { n: n >= 5 ? 0 : n, until: n >= 5 ? now() + 9e5 : 0 };
+      await FB.transact(lk, cur => {
+        const n = ((cur && cur.until > now()) ? 0 : (cur ? cur.n || 0 : 0)) + 1;
+        return { n: n >= 5 ? 0 : n, until: n >= 5 ? now() + 9e5 : 0 };
+      });
       return [401, { error: 'Incorrect username or password.' }];
     }
-    delete DB.loginFails[lk];
+    await FB.del(lk);
     return [200, { token: A.sign() }];
   }
   if (!A.verify(c.auth)) return [401, { error: 'Unauthorized' }];
 
   if (k === 'GET admin/data') {
-    // Merge this instance's temp reports with recent Ably history (oldest→newest
-    // so status updates apply in order); temp records win by id.
-    const byId = new Map();
-    const hist = await ablyHistory('wn-admin', 100);
-    hist.slice().reverse().forEach(m => {
-      const d = m && m.data; if (!d || !d.id) return;
-      if (m.name === 'report') byId.set(d.id, d);
-      else if (m.name === 'report-status') { const r = byId.get(d.id); if (r) r.status = d.status; }
-    });
-    DB.reports.forEach(r => byId.set(r.id, r));
-    const reports = Array.from(byId.values()).filter(r => r && r.t).sort((x, y) => y.t - x.t).slice(0, 200);
-    const bl = Object.entries(DB.bans).map(([kk, v]) => Object.assign({ key: kk }, v)).sort((x, y) => y.t - x.t);
+    const repObj = (await FB.get('reports')) || {};
+    const reports = Object.entries(repObj).map(([id, v]) => Object.assign({ id }, v)).filter(r => r.t).sort((x, y) => y.t - x.t).slice(0, 200);
+    const banObj = (await FB.get('bans')) || {};
+    const bl = Object.entries(banObj).map(([kk, v]) => Object.assign({ key: kk }, v)).sort((x, y) => y.t - x.t);
+    const cfg = await getCfg();
     return [200, {
-      reports, bans: bl, cfg: DB.cfg,
-      ext: { enabled: DB.cfg.ext !== undefined ? !!DB.cfg.ext : !!C.EXT.ENABLED_DEFAULT, urlSet: !!C.EXT.IRC_WS_URL, channel: C.EXT.IRC_CHANNEL, waitMs: C.EXT.WAIT_MS || 12000 },
+      reports, bans: bl, cfg,
+      ext: { enabled: cfg.ext !== undefined ? !!cfg.ext : !!C.EXT.ENABLED_DEFAULT, urlSet: !!C.EXT.IRC_WS_URL, channel: C.EXT.IRC_CHANNEL, waitMs: C.EXT.WAIT_MS || 12000 },
       stats: {
         open: reports.filter(r => r.status === 'open').length, total: reports.length,
-        bans: bl.filter(x => !x.until || x.until > now()).length, online: 0 // presence is client-side; see README
+        bans: bl.filter(x => !x.until || x.until > now()).length, online: await countOnline()
       }
     }];
   }
   if (k === 'POST admin/report') {
-    if (b.action === 'delete') {
-      const i = DB.reports.findIndex(r => r.id === String(b.id));
-      if (i >= 0) DB.reports.splice(i, 1);
-      ablyPublish('wn-admin', 'report-status', { id: String(b.id || '').slice(0, 40), status: 'deleted' }).catch(() => {});
-      return [200, { ok: true }];
-    }
+    if (b.action === 'delete') { await FB.del('reports/' + key(b.id)); return [200, { ok: true }]; }
     if (!['open', 'resolved', 'dismissed'].includes(b.status)) return [400, { error: 'Bad status' }];
-    const r = DB.reports.find(x => x.id === String(b.id));
-    if (r) { r.status = b.status; r.hist = (r.hist || []).concat([{ status: b.status, t: now() }]); }
-    ablyPublish('wn-admin', 'report-status', { id: String(b.id || '').slice(0, 40), status: b.status }).catch(() => {});
-    return [200, { ok: true }];
+    const r = await FB.transact('reports/' + key(b.id), cur => cur ? Object.assign({}, cur, { status: b.status, hist: (cur.hist || []).concat([{ status: b.status, t: now() }]) }) : undefined);
+    return r.committed ? [200, { ok: true }] : [404, { error: 'Report not found' }];
   }
   if (k === 'POST admin/ban') {
     const type = b.kind === 'ip' ? 'ip' : 'device', value = String(b.value || '').trim().slice(0, 64);
     const valid = type === 'ip' ? /^[0-9a-fA-F.:]{2,45}$/.test(value) : /^[a-f0-9]{8,64}$/i.test(value);
     if (!value || !valid) return [400, { error: type === 'ip' ? 'Enter a valid IP address.' : 'Enter a valid device ID.' }];
     const hrs = Math.min(24 * 365, Math.max(0, +b.hours || 0)), bk = (type === 'ip' ? 'i_' : 'd_') + key(value);
-    const rec = { type, value, until: hrs ? now() + hrs * 36e5 : 0, reason: String(b.reason || '').slice(0, 200), t: now() };
-    DB.bans[bk] = rec;
-    ablyPublish('wn-bans', 'ban', Object.assign({ key: bk }, rec)).catch(() => {});
-    if (b.reportId) { const r = DB.reports.find(x => x.id === String(b.reportId)); if (r) r.status = 'resolved'; }
+    await FB.set('bans/' + bk, { type, value, until: hrs ? now() + hrs * 36e5 : 0, reason: String(b.reason || '').slice(0, 200), t: now() });
+    delete temp.banCache[bk];
+    if (b.reportId) await FB.patch('reports/' + key(b.reportId), { status: 'resolved' }).catch(() => {});
     return [200, { ok: true }];
   }
   if (k === 'POST admin/unban') {
-    const bk = key(b.key); delete DB.bans[bk];
-    ablyPublish('wn-bans', 'unban', { key: bk }).catch(() => {});
+    const bk = key(b.key); await FB.del('bans/' + bk); delete temp.banCache[bk];
     return [200, { ok: true }];
   }
   if (k === 'POST admin/settings') {
-    DB.cfg.announcement = String(b.announcement || '').slice(0, 300);
-    DB.cfg.maintenance = !!b.maintenance;
-    DB.cfg.images = b.images !== false;
-    if (b.ext !== undefined) DB.cfg.ext = !!b.ext;
+    const patch = { announcement: String(b.announcement || '').slice(0, 300), maintenance: !!b.maintenance, images: b.images !== false };
+    if (b.ext !== undefined) patch.ext = !!b.ext;
+    await FB.patch('cfg', patch);
     return [200, { ok: true }];
   }
   return [404, { error: 'Not found' }];
@@ -293,31 +337,29 @@ module.exports = async (req, res) => {
     const k = c.m + ' ' + c.p;
     let out;
     if (k === 'GET config') {
-      const bn = (c.dev && c.ip) ? banOf(c.dev, c.ip) : null;
+      const cfg = await getCfg();
+      const bn = (c.dev && c.ip) ? await banOf(c.dev, c.ip) : null;
       out = [200, {
-        announcement: DB.cfg.announcement || '', maintenance: !!DB.cfg.maintenance,
-        images: DB.cfg.images !== false, ably: true,
+        announcement: cfg.announcement || '', maintenance: !!cfg.maintenance,
+        images: cfg.images !== false, ably: true, firebase: FB.configured,
         turnstileSiteKey: C.TURNSTILE_SITEKEY || '',
-        ext: extPublic(),
+        ext: extPublic(cfg),
+        online: await countOnline(),
         banned: bn ? { reason: bn.reason || '', until: bn.until || 0 } : null
       }];
     } else if (k === 'POST ably-token') {
       if (!validId(c)) return sendRes(res, 400, { error: 'Bad request' });
-      const bn = banOf(c.dev, c.ip);
+      const bn = await banOf(c.dev, c.ip);
       if (bn) return sendRes(res, 403, { banned: true, reason: bn.reason || '', until: bn.until || 0 });
       if (!rateLimit('tok/ip/' + c.ip, L.TOKEN_PER_MIN_IP, 60000) || !rateLimit('tok/uid/' + c.uid, L.TOKEN_PER_MIN_UID, 60000)) {
         return sendRes(res, 429, { error: 'Too many requests. Please wait a minute.' });
       }
-      if (!(await turnstileOk(body.turnstile || c.q.get('turnstile') || '', c.ip, c.dev, c.uid))) {
+      if (!(await turnstileOk(body.turnstile || '', c.ip, c.dev, c.uid))) {
         return sendRes(res, 403, { turnstile: true, error: 'Bot check failed. Please try again.' });
       }
       if (!ablyKeys().length) return sendRes(res, 503, { error: 'Realtime is not configured.' });
-      // Wildcard channel "*" is required: this Ably version does not match wn-* patterns for publish.
       const capability = { '*': ['subscribe', 'publish', 'presence', 'history'] };
       try {
-        // Exchange the signed request server-side (primary key, then fallback) and
-        // return TokenDetails: both SDK v2 and v3 accept {token,...} from authUrl,
-        // while a {tokenRequest:{...}} wrapper is rejected by v3.
         const t = await getToken(c.uid, capability);
         out = [200, { token: t.token, expires: t.expires, issued: t.issued, capability: t.capability, clientId: t.clientId }];
       } catch (e) { out = [502, { error: 'Realtime unavailable. Please try again.' }]; }

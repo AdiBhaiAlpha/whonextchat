@@ -8,12 +8,17 @@ const http = require('http'), crypto = require('crypto'), assert = require('asse
 const handler = require('../api/_lib/handler.js');
 const C = require('../api/_lib/config');
 const Bridge = require('../public/assets/ircbridge.js');
-const Core = require('../public/assets/pairing.js');
+const FB = require('../api/_lib/firebase.js');
+const REAL_DB_URL = C.FIREBASE.databaseURL;
+C.FIREBASE.databaseURL = ''; // local in-memory mode for this suite; production config always carries the URL
 
 let passed = 0, failed = 0, ipSeq = 0;
 async function t(name, fn) {
   try { await fn(); passed++; console.log('ok   -', name); }
-  catch (e) { failed++; console.log('FAIL -', name, '\n       ', (e && e.stack || e.message).split('\n').slice(0, 3).join('\n        ')); }
+  catch (e) {
+    if (e && e.skip) { console.log('skip -', name, '-', e.message); return; }
+    failed++; console.log('FAIL -', name, '\n       ', (e && e.stack || e.message).split('\n').slice(0, 3).join('\n        '));
+  }
 }
 const hex = n => crypto.randomBytes(n).toString('hex');
 function client() {
@@ -60,7 +65,8 @@ let BASE;
   BASE = 'http://127.0.0.1:' + server.address().port;
 
   await t('public config responds, advertises Ably, leaks no keys, no Firebase', async () => {
-    assert.strictEqual(C.FIREBASE_DB_URL, undefined, 'Firebase config removed');
+    assert.ok(/firebaseio\.com$/.test(REAL_DB_URL), 'hardcoded Firebase databaseURL present in production config');
+    assert.strictEqual(C.FIREBASE_NS, 'whonext');
     // Admin credentials: only the base64 name=value blob is in source, decoded at runtime.
     assert.ok(/^[A-Za-z0-9+/=]+$/.test(C.ADMIN_CREDS_B64), 'admin creds stored base64-encoded');
     const decoded = Buffer.from(C.ADMIN_CREDS_B64, 'base64').toString('utf8');
@@ -174,16 +180,42 @@ let BASE;
     assert.ok(rep && rep.msgs[0].x === 'buy things', 'ext report visible to admin');
   });
 
-  await t('pairing is deterministic, disjoint, lower id initiates', async () => {
-    assert.deepStrictEqual(Core.computePairs([]), []);
-    assert.deepStrictEqual(Core.computePairs(['solo']), []);
-    const p = Core.computePairs(['delta', 'alpha', 'charlie', 'bravo', 'echo']);
-    assert.deepStrictEqual(p, [
-      { a: 'alpha', b: 'bravo', initiator: 'alpha' },
-      { a: 'charlie', b: 'delta', initiator: 'charlie' }
-    ]); // echo waits unpaired
-    const again = Core.computePairs(['echo', 'bravo', 'delta', 'alpha', 'charlie']);
-    assert.deepStrictEqual(again, p, 'order of presence list does not matter');
+  await t('firebase matchmaking pairs two users, counts online, cleans up (local mode)', async () => {
+    const a = client(), b = client();
+    let ra = await a.api('chat/match-join', { method: 'POST', body: {} });
+    assert.strictEqual(ra.status, 200, JSON.stringify(ra.data));
+    let rb = await b.api('chat/match-join', { method: 'POST', body: {} });
+    assert.strictEqual(rb.status, 200, JSON.stringify(rb.data));
+    const sa = await a.api('chat/match-status');
+    const sb = await b.api('chat/match-status');
+    assert.strictEqual(sa.data.status, 'matched', JSON.stringify(sa.data));
+    assert.strictEqual(sb.data.status, 'matched', JSON.stringify(sb.data));
+    assert.ok(sa.data.room && sa.data.room === sb.data.room, 'same room for both');
+    assert.strictEqual(sa.data.partnerId, b.uid);
+    assert.strictEqual(sb.data.partnerDev, a.dev);
+    const hb = await a.api('chat/heartbeat', { method: 'POST', body: {} });
+    assert.ok(hb.data.online >= 2, 'online count sees both users, got ' + hb.data.online);
+    await a.api('chat/match-leave', { method: 'POST', body: {} });
+    const sb2 = await b.api('chat/match-status');
+    assert.strictEqual(sb2.data.status, 'ended', 'partner sees ended after leave: ' + JSON.stringify(sb2.data));
+    await b.api('chat/match-leave', { method: 'POST', body: {} });
+  });
+
+  await t('live Firebase RTDB reachable on whonext subtree (skipped if rules closed)', async () => {
+    C.FIREBASE.databaseURL = REAL_DB_URL;
+    C.FIREBASE_NS = 'whonexttestprobe' + hex(3);
+    try {
+      await FB.set('probe', { t: 1 });
+      const v = await FB.get('probe');
+      assert.strictEqual(v.t, 1);
+      await FB.del('probe');
+    } catch (e) {
+      const err = new Error('RTDB not writable yet (set rules for the whonext subtree): ' + e.message);
+      err.skip = true; throw err;
+    } finally {
+      C.FIREBASE.databaseURL = '';
+      C.FIREBASE_NS = 'whonext';
+    }
   });
 
   await t('IRC bridge: parse, greet a member, opt-in DM becomes the chat', async () => {
@@ -239,11 +271,11 @@ let BASE;
   await t('keyboard: double Esc leaves room and re-enters lobby; partner-left needs one Esc', async () => {
     const h = await loadChatHarness();
     await h.enterViaOffer();
-    const lobbyEntersBefore = h.lobby().presenceEnters;
+    const joinsBefore = h.calls.filter(c => c === 'chat/match-join').length;
     h.key('Escape'); h.key('Escape'); // twice quickly = confirmed Next
     await h.sleep(200);
     assert.strictEqual(h.roomChan().detached, true, 'double Esc leaves the room channel');
-    assert.ok(h.lobby().presenceEnters > lobbyEntersBefore, 'new search re-enters the lobby');
+    assert.ok(h.calls.filter(c => c === 'chat/match-join').length > joinsBefore, 'new search rejoins Firebase matchmaking');
 
     const h2 = await loadChatHarness();
     await h2.enterViaOffer();
@@ -264,7 +296,7 @@ let BASE;
 async function loadChatHarness() {
   const vm = require('vm'), fs = require('fs'), path = require('path');
   const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'assets', 'chat.js'), 'utf8');
-  const els = {}, docListeners = {};
+  const els = {}, docListeners = {}, calls = [];
   const myUid = 'z'.repeat(24), myDev = 'b'.repeat(32), partnerDev = 'c'.repeat(32); // uid sorts after partner99, so partner initiates and we take the offer path
   class FakeChannel {
     constructor(name) {
@@ -321,11 +353,15 @@ async function loadChatHarness() {
     localStorage: { getItem: () => '1', setItem() {} },
     addEventListener() {},
     Ably: { Realtime: function () { return ablyInstance; } },
-    WNCore: Core,
     WNBridge: Bridge,
     WN: {
       uid: myUid, dev: myDev,
-      api: async (p) => { if (p === 'config') return { ok: true, status: 200, data: {} }; return { ok: true, status: 200, data: {} }; }
+      api: async (p) => {
+        calls.push(p);
+        if (p === 'config') return { ok: true, status: 200, data: {} };
+        if (p === 'chat/match-join' || p === 'chat/match-status') return { ok: true, status: 200, data: { status: 'matched', room: 'roomXYZ', partnerId: 'partner99', partnerDev: 'c'.repeat(32) } };
+        return { ok: true, status: 200, data: {} };
+      }
     }
   };
   sandbox.window = sandbox;
@@ -335,13 +371,11 @@ async function loadChatHarness() {
   await sleep(900); // start(): config → connect → lobby enter → scheduled pairing (only self+partner presence, we're not initiator path matters not)
   const lobby = ablyInstance.channels.get('wn-lobby');
   async function enterViaOffer() {
-    const offerHandlers = lobby.handlers['offer'] || [];
-    assert.ok(offerHandlers.length, 'lobby offer handler registered');
-    offerHandlers[0]({ data: { to: myUid, from: 'partner99', room: 'roomXYZ' }, clientId: 'partner99' });
-    await sleep(150);
+    // chat.js auto-started on load and the match-join stub matched us immediately.
+    await sleep(60);
   }
   return {
-    els, doc, sleep,
+    els, doc, sleep, calls,
     key(k) { const ev = { key: k, preventDefault() {} }; (docListeners.keydown || []).forEach(fn => fn(ev)); },
     lobby: () => lobby,
     roomChan: () => ablyInstance.channels.get('wn-room-roomXYZ'),

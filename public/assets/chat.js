@@ -1,18 +1,18 @@
 (function () {
   var $ = function (s) { return document.querySelector(s); };
   var el = { gate: $('#gate'), find: $('#find'), ban: $('#ban'), msgs: $('#msgs'), form: $('#form'), st: $('#st'),
-    rep: $('#rep'), next: $('#next'), txt: $('#txt'), file: $('#file'), dlg: $('#dlg'), imgb: $('#imgb'), sure: $('#sure') };
+    rep: $('#rep'), next: $('#next'), txt: $('#txt'), file: $('#file'), dlg: $('#dlg'), imgb: $('#imgb'), sure: $('#sure'),
+    onlineFind: $('#onlineFind') };
   var myId = WN.uid;
   var room = null, alive = false, switching = false;
   var escArmUntil = 0, escTimer = null; // double-Esc confirmation window (2s)
   var extMode = false, extFailed = false, bridge = null, localSeq = 0, extCfg = null;
   var turnWidget = null, turnTokenVal = '', publicCfg = null;
-  // Ably transport state
-  var ably = null, lobby = null, roomChan = null, roomId = null, partnerId = null, partnerDev = null;
-  var inRoom = false, ended = false, pendingOffer = null, offerTimer = null, pairTimer = null, extTimer = null;
-  var offeredTo = {}, memberDevs = {}, transcript = [], waitingSince = 0, usingFallback = false;
-  var lastPartnerId = null, searchTimer = null;
-  var seen = new Set(), seenOffers = new Set();
+  // Firebase matchmaking + Ably room transport state
+  var ably = null, roomChan = null, roomId = null, partnerId = null, partnerDev = null;
+  var inRoom = false, ended = false, lastPartnerId = null;
+  var matchTimer = null, hbTimer = null, transcript = [], waitingSince = 0, usingFallback = false;
+  var seen = new Set();
 
   function show(n) {
     ['gate', 'find', 'ban'].forEach(function (k) { el[k].hidden = k !== n; });
@@ -38,6 +38,9 @@
     el.msgs.appendChild(d); scroll();
   }
   function addLocal(text, me) { add({ id: 'x' + (++localSeq), me: me, ty: 't', x: text }); }
+  function updateOnline(n) {
+    if (el.onlineFind && typeof n === 'number') { el.onlineFind.textContent = '● ' + n + ' online now'; el.onlineFind.hidden = false; }
+  }
   function blocked(r) {
     if (r.data && r.data.banned) {
       alive = false; stopBridge(); show('ban'); status('Restricted');
@@ -148,7 +151,7 @@
     });
   }
 
-  // --- Ably transport: lobby presence pairing + per-room channel ---
+  // --- Firebase matchmaking (searching) + Ably room (chatting) ---
   function connectAbly() {
     if (ably) return ably;
     var opts = { authUrl: '/api/ably-token', authMethod: 'POST', authHeaders: { 'x-device': WN.dev, 'x-uid': WN.uid } };
@@ -163,8 +166,8 @@
       if (!usingFallback) { // primary Ably key rejected: retry once with the fallback key
         usingFallback = true;
         try { ably.close(); } catch (e) {}
-        ably = null; lobby = null;
-        if (alive) { connectAbly(); enterLobby(); }
+        ably = null;
+        if (alive) { connectAbly(); if (!inRoom) joinMatch(); }
       } else { status('Offline'); }
     });
     return ably;
@@ -182,11 +185,10 @@
   }
   function partnerLeft() {
     if (!inRoom || ended) return;
-    ended = true;
+    ended = true; stopHeartbeat();
     sys('The stranger has left.'); status('Ended');
     el.txt.disabled = true; el.imgb.style.opacity = '.4'; el.next.textContent = 'New chat';
   }
-  function clearOfferTimer() { if (offerTimer) { clearTimeout(offerTimer); offerTimer = null; } }
   async function leaveRoomChan() {
     if (!roomChan) return;
     var ch = roomChan; roomChan = null;
@@ -194,150 +196,81 @@
     try { ch.unsubscribe(); } catch (e) {}
     try { await ch.detach(); } catch (e) {}
   }
+  function stopMatchPoll() { if (matchTimer) { clearInterval(matchTimer); matchTimer = null; } }
+  function stopHeartbeat() { if (hbTimer) { clearInterval(hbTimer); hbTimer = null; } }
+  function startHeartbeat() {
+    stopHeartbeat();
+    hbTimer = setInterval(function () {
+      WN.api('chat/heartbeat', { method: 'POST' }).then(function (r) { if (blocked(r)) return; updateOnline(r.data && r.data.online); }).catch(function () {});
+    }, 15000);
+  }
   async function leaveCurrent() {
-    clearOfferTimer(); pendingOffer = null;
-    stopBridge(); extMode = false; stopExtWatch();
+    stopMatchPoll(); stopHeartbeat();
+    stopBridge(); extMode = false;
     await leaveRoomChan();
     roomId = null; partnerId = null; partnerDev = null; inRoom = false; transcript = [];
   }
+  async function serverLeave(keepalive) {
+    try { await WN.api('chat/match-leave', { method: 'POST', keepalive: !!keepalive }); } catch (e) {}
+  }
   function enterChatState() {
-    inRoom = true; pendingOffer = null; clearOfferTimer(); stopExtWatch(); stopSearchRetry();
+    inRoom = true; stopMatchPoll();
     reset(); room = roomId;
     show('chat'); sys('You are connected to a stranger. Say hello, and never share personal details.'); status('Connected', 'ok');
     el.txt.disabled = false; el.file.disabled = false; el.imgb.style.opacity = '';
+    startHeartbeat();
     if (roomChan && roomChan.history) { // fill anything broadcast before we finished subscribing
       roomChan.history({ limit: 50 }).then(function (h) {
         h.items.slice().reverse().forEach(function (m) { if (m.name === 'msg') renderAbly(m.data, m.clientId); });
       }).catch(function () {});
     }
   }
-  function schedulePair() {
-    if (pairTimer) return;
-    pairTimer = setTimeout(function () { pairTimer = null; tryPair(); }, 250);
+  async function joinRoomAbly(d) {
+    roomId = d.room; partnerId = d.partnerId || null; partnerDev = d.partnerDev || null;
+    roomChan = ably.channels.get('wn-room-' + roomId);
+    await roomChan.attach();
+    roomChan.subscribe('msg', function (m) { renderAbly(m.data, m.clientId); });
+    roomChan.presence.subscribe(onRoomPresence);
+    await roomChan.presence.enter({ dev: WN.dev });
+    enterChatState();
   }
-  function schedulePairRetry(ms) {
-    if (pairTimer) clearTimeout(pairTimer);
-    pairTimer = setTimeout(function () { pairTimer = null; tryPair(); }, ms);
+  function onMatched(d) {
+    stopMatchPoll();
+    joinRoomAbly(d).catch(function () {
+      if (alive && !inRoom) { status('Searching', 'warn'); setTimeout(function () { if (alive) joinMatch(); }, 2500); }
+    });
   }
-  // While searching, re-check pairing every 2s: presence snapshots can be stale
-  // and a single missed trigger would otherwise stall the match indefinitely.
-  function startSearchRetry() {
-    if (searchTimer) return;
-    searchTimer = setInterval(function () { if (alive && !inRoom && !extMode) tryPair(); }, 2000);
+  async function pollOnce() {
+    if (!alive || inRoom || extMode) return;
+    var r = await WN.api('chat/match-status');
+    if (!alive || inRoom || extMode) return;
+    if (blocked(r)) return;
+    var d = r.data || {};
+    if (d.status === 'matched') { onMatched(d); return; }
+    if (d.status === 'waiting') {
+      updateOnline(d.online);
+      if (extCfg && !extFailed && Date.now() - waitingSince > (extCfg.waitMs || 12000)) startBridge(extCfg);
+    } else if (d.status === 'idle') { joinMatch(); }
   }
-  function stopSearchRetry() { if (searchTimer) { clearInterval(searchTimer); searchTimer = null; } }
-  async function tryPair() {
-    if (!alive || inRoom || pendingOffer || extMode || !lobby) return;
-    var members;
-    try { members = await lobby.presence.get(); } catch (e) { return; }
-    if (!alive || inRoom || pendingOffer || extMode) return; // state may have changed while awaiting
-    members.forEach(function (m) { if (m.data && m.data.dev) memberDevs[m.clientId] = m.data.dev; });
-    var pairs = window.WNCore.computePairs(members.map(function (m) { return m.clientId; }));
-    var mine = null, i;
-    for (i = 0; i < pairs.length; i++) if (pairs[i].a === myId || pairs[i].b === myId) mine = pairs[i];
-    if (!mine || mine.initiator !== myId) return; // the lower id initiates; we wait for their offer
-    var partner = mine.a === myId ? mine.b : mine.a;
-    // Pressing Next means "someone new": avoid the previous partner while other
-    // people are around. With only the two of you online, rematching is allowed.
-    if (partner === lastPartnerId && members.length > 2) { schedulePairRetry(1000); return; }
-    if (offeredTo[partner] && Date.now() - offeredTo[partner] < 15000) {
-      // Cooldown still running: schedule a retry for when it expires instead of
-      // silently giving up (no presence event may arrive to re-trigger us).
-      schedulePairRetry(15000 - (Date.now() - offeredTo[partner]) + 100);
-      return;
-    }
-    initiateOffer(partner);
+  function startMatchPoll() {
+    stopMatchPoll();
+    matchTimer = setInterval(function () { pollOnce(); }, 1500);
   }
-  async function initiateOffer(partner) {
-    var r = 'r' + rid(6);
-    pendingOffer = { room: r, to: partner }; offeredTo[partner] = Date.now();
-    roomId = r; partnerId = partner; partnerDev = memberDevs[partner] || null;
-    try {
-      roomChan = ably.channels.get('wn-room-' + r);
-      await roomChan.attach();
-      roomChan.subscribe('accept', function (msg) {
-        if (pendingOffer && pendingOffer.room === r && msg.clientId === partner) enterChatState();
-      });
-      roomChan.subscribe('msg', function (msg) { renderAbly(msg.data, msg.clientId); });
-      roomChan.presence.subscribe(onRoomPresence);
-      await roomChan.presence.enter({ dev: WN.dev });
-      await lobby.publish('offer', { room: r, from: myId, to: partner });
-      offerTimer = setTimeout(async function () {
-        if (pendingOffer && pendingOffer.room === r) {
-          pendingOffer = null; await leaveRoomChan();
-          if (roomId === r) { roomId = null; partnerId = null; }
-          schedulePair();
-        }
-      }, 4000); // short: a dead/ghost partner costs at most one 4s cycle before we re-pair
-    } catch (e) { pendingOffer = null; await leaveRoomChan(); }
+  async function joinMatch() {
+    if (!alive) return;
+    waitingSince = Date.now(); extFailed = false;
+    var r = await WN.api('chat/match-join', { method: 'POST', body: { lastPartner: lastPartnerId || '', turnstile: turnTokenVal || '' } });
+    if (!alive) return;
+    if (blocked(r)) return;
+    if (r.status === 403 && r.data && r.data.turnstile) { status('Bot check failed'); return; }
+    if (!r.ok) { status('Offline'); startMatchPoll(); return; }
+    if (r.data.status === 'matched') { onMatched(r.data); return; }
+    updateOnline(r.data.online);
+    startMatchPoll();
   }
-  async function catchUpOffers() {
-    try {
-      var h = await lobby.history({ limit: 30 });
-      var nowT = Date.now();
-      for (var i = h.items.length - 1; i >= 0; i--) {
-        var m = h.items[i];
-        if (m.name === 'offer' && m.data && m.data.to === myId && nowT - (m.timestamp || 0) < 20000) {
-          onOffer({ data: m.data, clientId: m.clientId });
-        }
-      }
-    } catch (e) {}
-  }
-  async function onOffer(msg) {
-    var d = msg.data || {};
-    if (d.to !== myId || msg.clientId !== d.from || inRoom || pendingOffer || extMode) return;
-    if (d.room && seenOffers.has(d.room)) return; // live + history catch-up must not double-accept
-    if (d.room) seenOffers.add(d.room);
-    roomId = d.room; partnerId = d.from;
-    try {
-      var ms = await lobby.presence.get();
-      ms.forEach(function (m) { if (m.data && m.data.dev) memberDevs[m.clientId] = m.data.dev; });
-    } catch (e) {}
-    if (partnerId === lastPartnerId && ((typeof ms !== 'undefined' && ms && ms.length) || 0) > 2) {
-      roomId = null; partnerId = null; return; // previous partner: decline while alternatives exist
-    }
-    partnerDev = memberDevs[partnerId] || null;
-    try {
-      roomChan = ably.channels.get('wn-room-' + roomId);
-      await roomChan.attach();
-      roomChan.subscribe('msg', function (m) { renderAbly(m.data, m.clientId); });
-      roomChan.presence.subscribe(onRoomPresence);
-      await roomChan.presence.enter({ dev: WN.dev });
-      enterChatState();
-      await roomChan.publish('accept', { room: roomId });
-    } catch (e) { await leaveRoomChan(); }
-  }
-  async function enterLobby() {
-    if (!ably || !alive) return;
-    try {
-      if (!lobby) {
-        lobby = ably.channels.get('wn-lobby');
-        lobby.subscribe('offer', function (msg) { onOffer(msg); });
-        lobby.presence.subscribe(function (u) {
-          if (u.clientId && u.data && u.data.dev) memberDevs[u.clientId] = u.data.dev;
-          // A member (re)entering the lobby is available again: forget any old
-          // offer cooldown for them so re-pairing after Next is not blocked.
-          if (u.clientId && (u.action === 'enter' || u.action === 'present' || u.action === 'update')) delete offeredTo[u.clientId];
-          schedulePair();
-        });
-      }
-      await lobby.attach();
-      await lobby.presence.enter({ dev: WN.dev });
-      waitingSince = Date.now(); extFailed = false;
-      catchUpOffers(); // an offer published before our subscription attached would otherwise be missed until timeout
-      startExtWatch(); startSearchRetry(); schedulePair();
-    } catch (e) { status('Offline'); sys('Could not connect. Please press Next to retry.'); }
-  }
-  function startExtWatch() {
-    stopExtWatch();
-    extTimer = setInterval(function () {
-      if (alive && !inRoom && !extMode && !extFailed && extCfg && Date.now() - waitingSince > (extCfg.waitMs || 12000)) startBridge(extCfg);
-    }, 1000);
-  }
-  function stopExtWatch() { if (extTimer) { clearInterval(extTimer); extTimer = null; } }
 
   function startBridge(ext) {
-    extMode = true; extFailed = true; // only try once per search, even if it fails
+    extMode = true; extFailed = true; stopMatchPoll(); // only try once per search, even if it fails
     reset(); show('chat'); status('Connecting you', 'warn');
     sys('No WhoNext user is available yet. Connecting you with a volunteer from a public chat community…');
     el.txt.disabled = true; el.file.disabled = true; el.imgb.style.opacity = '.4';
@@ -355,25 +288,26 @@
           extMode = false; stopBridge();
           el.txt.disabled = false; el.file.disabled = false; el.imgb.style.opacity = '';
           waitingSince = Date.now(); show('find'); status('Searching', 'warn');
+          startMatchPoll();
         }
       });
       bridge.start();
-    } catch (e) { extMode = false; show('find'); status('Searching', 'warn'); }
+    } catch (e) { extMode = false; show('find'); status('Searching', 'warn'); startMatchPoll(); }
   }
 
   async function nextChat() {
     if (switching) return; // double-click / impatient double Next must not create two searches
     switching = true; el.next.disabled = true; disarmEsc(false);
     if (partnerId) lastPartnerId = partnerId; // "Next" means someone new, not the same stranger again
-    try { await leaveCurrent(); } catch (e) {}
+    try { await leaveCurrent(); await serverLeave(); } catch (e) {}
     reset(); show('find'); status('Searching', 'warn');
     alive = true; switching = false;
-    enterLobby();
+    joinMatch();
   }
   async function cancelSearch() {
     if (switching) return;
-    switching = true; alive = false; disarmEsc(false); stopSearchRetry();
-    try { await leaveCurrent(); if (lobby) await lobby.presence.leave(); } catch (e) {}
+    switching = true; alive = false; disarmEsc(false);
+    try { await leaveCurrent(); await serverLeave(); } catch (e) {}
     switching = false; show('gate'); status('Ready');
   }
   async function start() {
@@ -386,18 +320,19 @@
       if (d.banned && blocked({ data: { banned: true, reason: d.banned.reason, until: d.banned.until } })) return;
       if (d.maintenance && blocked({ data: { maintenance: true } })) return;
       extCfg = d.ext || null;
+      updateOnline(d.online);
       turnTokenVal = await turnstileToken();
       if (typeof Ably === 'undefined') { status('Offline'); sys('Realtime library could not be loaded.'); return; }
       connectAbly();
-      await enterLobby();
+      joinMatch();
     } finally { switching = false; }
   }
 
   el.next.onclick = nextChat;
   if (el.sure) el.sure.onclick = function () { disarmEsc(false); nextChat(); }; // click "sure?" = second Esc
   $('#stop').onclick = cancelSearch;
-  window.addEventListener('pagehide', function () { if (ably) { try { ably.close(); } catch (e) {} } });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && alive && !inRoom && !extMode) schedulePair(); });
+  window.addEventListener('pagehide', function () { serverLeave(true); if (ably) { try { ably.close(); } catch (e) {} } });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && alive && !inRoom && !extMode) pollOnce(); });
 
   el.form.onsubmit = async function (e) {
     e.preventDefault();

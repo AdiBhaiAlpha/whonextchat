@@ -25,7 +25,28 @@ module.exports = {
   // ImgBB image hosting (chat images are uploaded server-side, never from the browser)
   IMGBB_KEY: '74c731b16019f9f3bb556165d892f269',
 
-  // Ably realtime (matching presence, room channels, admin/ban broadcasts).
+  // Firebase Realtime Database — coordination/persistence layer (online
+  // presence, matchmaking queue/rooms, bans, reports, settings), under the
+  // `whonext` namespace so it never collides with the owner's other apps on
+  // this project. Hardcoded by owner decision. Access is via REST from the
+  // server only; the console rules must allow read/write on the whonext
+  // subtree (or set FIREBASE_SECRET to a database secret). If databaseURL is
+  // emptied, the server falls back to in-memory storage for LOCAL DEV ONLY —
+  // production deployments always carry the URL above.
+  FIREBASE: {
+    apiKey: 'AIzaSyAReYSB7h9BnzDft55nBJRHUfomlnD-V-A',
+    authDomain: 'lumora-ltd.firebaseapp.com',
+    databaseURL: 'https://lumora-ltd-default-rtdb.firebaseio.com',
+    projectId: 'lumora-ltd',
+    storageBucket: 'lumora-ltd.firebasestorage.app',
+    messagingSenderId: '802192997514',
+    appId: '1:802192997514:web:0afdddb171e4fdbbcc4173',
+    measurementId: 'G-QPJ1SPHKDB'
+  },
+  FIREBASE_NS: 'whonext',
+  FIREBASE_SECRET: '', // optional legacy database secret (Project settings > Service accounts > Database secrets)
+
+  // Ably realtime (room channels for messages).
   // Format: "appId.keyId:keySecret". The FALLBACK key is used automatically if
   // signing/exchange with the primary key fails. Keys never leave the server:
   // browsers receive short-lived signed token requests only.
